@@ -83,3 +83,7 @@ SD 卡根目录/
 - [PuzzleFF/zfc-patchkit](https://github.com/PuzzleFF/zfc-patchkit)
 
 请查看 [第三方说明](THIRD_PARTY_NOTICES.md) 与 [GitHub 上传指南](docs/publishing.md)。
+
+### Nikan Zfc固件交流群
+
+欢迎加入 QQ 群 **1018857819**，交流固件玩法、分享 LUT 和快门声，或反馈 Bug。
