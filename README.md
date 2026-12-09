@@ -4,7 +4,11 @@
 
 面向 **Nikon Z fc C 1.81** 的一体化固件扩展套件。当前版本将 **24 项扩展功能**随同一个 `ZFC/WL.PATCH` 加载，扩展菜单固定在主菜单第 8 个标签页。安装配套加载器和卡补丁后，即可在机身上调整支持设置的功能。仓库提供构建这套 Z fc 集成版的源码，构建时需自行准备 Nikon 官方 `Z_fc_0181.bin`。
 
-已完成 **Z fc 电子取景器（EVF）**适配。
+已完成 Z fc 电子取景器（EVF）适配。
+
+## Nikan Zfc固件交流群
+
+欢迎加入 QQ 群 **1018857819**，交流固件玩法、分享 LUT 和快门声，或反馈 Bug。
 
 ## 功能一览
 
@@ -83,7 +87,3 @@ SD 卡根目录/
 - [PuzzleFF/zfc-patchkit](https://github.com/PuzzleFF/zfc-patchkit)
 
 请查看 [第三方说明](THIRD_PARTY_NOTICES.md) 与 [GitHub 上传指南](docs/publishing.md)。
-
-### Nikan Zfc固件交流群
-
-欢迎加入 QQ 群 **1018857819**，交流固件玩法、分享 LUT 和快门声，或反馈 Bug。

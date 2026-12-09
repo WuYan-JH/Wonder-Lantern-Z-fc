@@ -38,6 +38,10 @@ SD card root/
 
 Turn the camera off, remove the SD card containing `WL.PATCH`, and turn the camera back on. To keep shooting, insert a regular SD card.
 
+## QQ community and feedback
+
+Join **Nikan Zfc固件交流群** on QQ (**1018857819**) to discuss the firmware, share LUTs and shutter sounds, or report bugs.
+
 ## Included features
 
 | Feature | What it does |
@@ -76,7 +80,3 @@ As of December 9, 2026, the project author has tested the 24-feature build on a 
 This independent Z fc port draws on the Wonder Lantern Z30 extension architecture and zfc-patchkit's Z fc research. [Wonder Lantern Z30](https://github.com/WonderLantern/wonder-lantern-z30) · [zfc-patchkit](https://github.com/PuzzleFF/zfc-patchkit)
 
 See the [source build guide](docs/building.md) and [third-party notices](THIRD_PARTY_NOTICES.md). Both are currently in Chinese.
-
-### QQ community and feedback
-
-Join **Nikan Zfc固件交流群** on QQ (**1018857819**) to discuss the firmware, share LUTs and shutter sounds, or report bugs.
