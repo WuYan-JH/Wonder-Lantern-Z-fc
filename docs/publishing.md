@@ -4,7 +4,7 @@
 
 ## 上传清单
 
-提交解压目录中的 `src/`、`modules/`、`tools/`、`tests/`、`licenses/`、`docs/`、`patch.py`、`README.md`、`THIRD_PARTY_NOTICES.md`、`requirements.txt` 及 `.gitignore`。
+提交解压目录中的 `src/`、`modules/`、`tools/`、`tests/`、`licenses/`、`docs/`、`patch.py`、`README.md`、`README.en.md`、`THIRD_PARTY_NOTICES.md`、`requirements.txt` 及 `.gitignore`。
 
 官方包 `Z_fc_0181.bin`、解包镜像、本地 XOR 表、`output/`、`research/`、调试日志、个人资料和密钥保留在本地。生成的 `EG198581.BIN` 和 `ZFC/WL.PATCH` 通过下方的安装 ZIP 发布。
 
@@ -14,7 +14,7 @@
 
 ```powershell
 git init -b main
-git add .gitignore README.md THIRD_PARTY_NOTICES.md requirements.txt patch.py src modules tests tools docs licenses
+git add .gitignore README.md README.en.md THIRD_PARTY_NOTICES.md requirements.txt patch.py src modules tests tools docs licenses
 git diff --cached --stat
 git status --short
 git commit -m "Import Nikon Z fc C 1.81 firmware extension port"
