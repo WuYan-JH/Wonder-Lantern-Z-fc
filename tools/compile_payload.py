@@ -1,0 +1,189 @@
+"""Compile position-independent ARM Thumb C payloads for Nikon Z fc C 1.81 using arm-none-eabi-gcc."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_toolchain():
+    gcc = shutil.which('arm-none-eabi-gcc')
+    if gcc:
+        return Path(gcc).parent
+    for base in (Path(r'C:\Program Files (x86)'), Path(r'C:\Program Files')):
+        for p in sorted(base.glob('Arm GNU Toolchain*/*/bin/arm-none-eabi-gcc.exe'), reverse=True):
+            return p.parent
+    raise FileNotFoundError('arm-none-eabi-gcc not found')
+
+
+def build_module(src_dir: Path, c_file: str, out_py: Path, *,
+                 opt='-Os', extra_cflags=(), entry_sym=None, export_syms=(),
+                 doc_name=None, include_dirs=(), ld_path: Path | None = None,
+                 forbid_data=False):
+    tc = find_toolchain()
+    gcc = str(tc / 'arm-none-eabi-gcc.exe')
+    readelf = str(tc / 'arm-none-eabi-readelf.exe')
+    objcopy = str(tc / 'arm-none-eabi-objcopy.exe')
+    nm = str(tc / 'arm-none-eabi-nm.exe')
+    size_bin = str(tc / 'arm-none-eabi-size.exe')
+
+    ver = subprocess.run([gcc, '-dumpversion'], capture_output=True, text=True, check=True).stdout.strip()
+    ld_file = ld_path or (src_dir / 'module.ld')
+    ld_text = ld_file.read_text(encoding='utf-8')
+    c_path = src_dir / c_file
+
+    incs = [f'-I{src_dir}', *(f'-I{d}' for d in include_dirs)]
+    base_flags = [
+        '-mthumb', '-mcpu=cortex-a7', '-mfloat-abi=soft', opt, '-std=c11',
+        '-Wall', '-Wextra', '-Werror',
+        *extra_cflags,
+        '-ffreestanding', '-fno-builtin', '-fPIE', '-fno-common',
+        '-fno-jump-tables', '-ffunction-sections',
+        '-nostdlib', '-nostartfiles', '-static', '-Wl,--no-dynamic-linker',
+        *incs,
+    ]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        elf0 = tmp / 'm0.elf'
+        bin0 = tmp / 'm0.bin'
+        subprocess.run([gcc, *base_flags, f'-Wl,-T,{ld_file}', '-o', str(elf0), str(c_path), '-lgcc'], check=True)
+
+        rel = subprocess.run([readelf, '-r', str(elf0)], capture_output=True, text=True, check=True).stdout
+        if 'R_ARM' in rel:
+            raise RuntimeError(f'Relocations present in {c_file}:\n{rel}')
+        secs = subprocess.run([readelf, '-S', str(elf0)], capture_output=True, text=True, check=True).stdout
+        if re.search(r'\.(got|plt|dynamic)\b', secs):
+            raise RuntimeError(f'GOT/PLT/dynamic section present in {c_file}')
+        if forbid_data:
+            sz_out = subprocess.run([size_bin, '-A', str(elf0)], capture_output=True, text=True, check=True).stdout
+            for line in sz_out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == '.data' and int(parts[1]) != 0:
+                    raise RuntimeError(f'Writable .data present in {c_file}: {parts[1]} bytes')
+
+        subprocess.run([objcopy, '-O', 'binary', '-j', '.text', str(elf0), str(bin0)], check=True)
+        code0 = bin0.read_bytes()
+
+        # Position-independence verification: re-link at 0x10000 and verify byte-for-byte identity
+        shift_ld = tmp / 'shift.ld'
+        shift_text = re.sub(r'(?m)^(\s*\.\s*=\s*)0;', r'\g<1>0x10000;', ld_text)
+        assert shift_text != ld_text, f'Could not shift origin in {ld_file}'
+        shift_ld.write_text(shift_text, encoding='utf-8')
+        elf1 = tmp / 'm1.elf'
+        bin1 = tmp / 'm1.bin'
+        subprocess.run([gcc, *base_flags, f'-Wl,-T,{shift_ld}', '-o', str(elf1), str(c_path), '-lgcc'], check=True)
+        subprocess.run([objcopy, '-O', 'binary', '-j', '.text', str(elf1), str(bin1)], check=True)
+        code1 = bin1.read_bytes()
+        if code0 != code1:
+            raise RuntimeError(f'{c_file} is NOT position-independent (0 vs 0x10000 differed)')
+
+        nm_out = subprocess.run([nm, str(elf0)], capture_output=True, text=True, check=True).stdout
+        syms = {}
+        for line in nm_out.splitlines():
+            parts = line.split()
+            if len(parts) == 3:
+                syms[parts[2]] = int(parts[0], 16)
+        if entry_sym and syms.get(entry_sym) != 0:
+            raise RuntimeError(f'Entry symbol {entry_sym} is at {syms.get(entry_sym)!r}, expected 0')
+
+        exported = {}
+        for const_name, sym_name in export_syms:
+            if sym_name not in syms:
+                raise RuntimeError(f'Missing symbol {sym_name} in {c_file}')
+            exported[const_name] = syms[sym_name]
+
+    code = code0 + bytes(-len(code0) % 4)
+    digest = hashlib.sha256(code).hexdigest()
+    lines = [code[i:i + 48].hex() for i in range(0, len(code), 48)]
+    body = '\n'.join(f"    '{ln}'" for ln in lines)
+    extra_lines = ''.join(f'{k} = {v:#x}\n' for k, v in exported.items())
+    out_py.parent.mkdir(parents=True, exist_ok=True)
+    out_py.write_text(
+        f'"""Generated by tools/compile_payload.py from {doc_name or c_file} '
+        f'with arm-none-eabi-gcc {ver}. Do not edit."""\n'
+        f"SHA256 = '{digest}'\n"
+        f'SIZE = {len(code)}\n'
+        f'{extra_lines}'
+        f'CODE = bytes.fromhex(\n{body}\n)\n',
+        encoding='utf-8',
+    )
+    print(f'Built {out_py.relative_to(ROOT)}: {len(code)} bytes, sha256={digest[:16]}..., PIC verified, syms={exported}')
+
+
+def build_target(target: str):
+    if target == 'film_grain':
+        build_module(
+            ROOT / 'modules' / 'film_grain', 'film_grain.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'photo' / 'film_grain_payload.py',
+            opt='-O2', entry_sym='film_grain', doc_name='modules/film_grain/film_grain.c',
+        )
+    elif target == 'gyro_evr':
+        build_module(
+            ROOT / 'modules' / 'gyro_evr', 'gyro_evr.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'gyro' / 'payload.py',
+            opt='-Os', extra_cflags=('-DEVR_PRODUCT',), entry_sym='module_init',
+            export_syms=(('FRAME_HOOK', 'imu_frame_hook'),),
+            doc_name='modules/gyro_evr/gyro_evr.c (-DEVR_PRODUCT)',
+        )
+    elif target == 'imu_embedding':
+        build_module(
+            ROOT / 'modules' / 'imu_embedding', 'imu_embedding.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'gyro' / 'imu_embedding_payload.py',
+            opt='-Os', entry_sym='module_init',
+            include_dirs=(ROOT / 'modules' / 'gyro_evr',),
+            ld_path=ROOT / 'modules' / 'gyro_evr' / 'module.ld',
+            export_syms=(('FRAME_HOOK', 'imu_frame_hook'),),
+            doc_name='modules/imu_embedding/imu_embedding.c',
+        )
+    elif target == 'af_tracker':
+        build_module(
+            ROOT / 'modules' / 'af_tracker', 'af_tracker.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'photo' / 'af_tracker_payload.py',
+            opt='-Os', entry_sym='module_init',
+            doc_name='modules/af_tracker/af_tracker.c',
+        )
+    elif target == 'focus_lock':
+        build_module(
+            ROOT / 'modules' / 'focus_lock', 'focus_lock.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'photo' / 'focus_lock_payload.py',
+            opt='-Os', entry_sym='fl_entries', forbid_data=True,
+            doc_name='modules/focus_lock/focus_lock.c',
+        )
+    elif target == 'soft_focus':
+        build_module(
+            ROOT / 'modules' / 'soft_focus', 'soft_focus.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'photo' / 'soft_focus_payload.py',
+            opt='-O2', entry_sym='soft_focus', forbid_data=True,
+            doc_name='modules/soft_focus/soft_focus.c',
+        )
+    elif target == 'skin_soften':
+        build_module(
+            ROOT / 'modules' / 'skin_soften', 'skin_soften.c',
+            ROOT / 'src' / 'zfc_extensions' / 'features' / 'photo' / 'skin_soften_payload.py',
+            opt='-O2', entry_sym='skin_soften', forbid_data=True,
+            doc_name='modules/skin_soften/skin_soften.c',
+        )
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('target', choices=['film_grain', 'gyro_evr', 'imu_embedding', 'af_tracker',
+                                      'focus_lock', 'soft_focus', 'skin_soften', 'all', 'm4'])
+    args = p.parse_args()
+    if args.target == 'all':
+        for t in ('film_grain', 'gyro_evr', 'imu_embedding', 'af_tracker', 'focus_lock', 'soft_focus', 'skin_soften'):
+            build_target(t)
+    elif args.target == 'm4':
+        for t in ('gyro_evr', 'imu_embedding', 'af_tracker', 'focus_lock'):
+            build_target(t)
+    else:
+        build_target(args.target)
+
+
+if __name__ == '__main__':
+    main()

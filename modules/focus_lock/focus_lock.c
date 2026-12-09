@@ -1,0 +1,915 @@
+/* Focus limit and focus distance scale (2026-11-28, docs/lens-focus-lock.md "v60").
+ *
+ * Built into the EG and run in place (features/photo/focus_lock.py): no writable data
+ * of its own; its state lives in a pool block whose address sits in STATE_CELL (zero at
+ * boot), allocated and filled from A:\WL-FOCUS.CFG by the IMU task 3 s after boot (v97), the menu or the card loader.
+ *
+ * Entries (a branch table at the start of the payload, Thumb):
+ *   +0  fl_drive(params, cmd)   lens drive command builder hook (lens command task):
+ *       while ON with a limit for this lens, bounds the AF drive target params[0];
+ *   +4  fl_draw()               after every stock image draw (graphics task): the distance
+ *       scale on the photo live view while the focus ring is turned;
+ *   +8  fl_menu(row)            menu action (UI task): 0 OFF, 1 ON, 2 near limit = the
+ *       current distance (at the near end: clears it), 3 far limit = the current
+ *       distance (at infinity: clears it); saves the file; 1 ok, 0 failed;
+ *   +12 fl_state()              the ON / OFF row for the menu (0 / 1);
+ *   +20 fl_level(desc, choice)  v98: before every stock image draw (graphics task): on the stock
+ *       virtual horizon's image with choice 1 (Type A), draws the Type A level instead and
+ *       returns 1 (the stub then skips the stock image); 0 otherwise;
+ *   +16 fl_text(row)            v94: ASCII text for the menu: 2 / 3 the near / far limit of the
+ *       attached lens, "0.45m" / "-1" (not set; v95: the value only, shown in the row's right
+ *       column), 6 the lens
+ *       ("SN 1234567 50mm", "No lens"). fl_menu rows 4 / 5: reset this lens / all lenses.
+ *
+ * Lens data (lens logs LN000042 / 49 / 86 / 356, research/af/lens_summary.py):
+ *   0xC2502438 u16  focus distance, Nikon's code x 256: metres = 0.01 x 10^(v / 10240)
+ *                   (16-50 near end 55 x 256 = 0.24 m, 50-250 68 x 256 = 0.50 m); 0 when the
+ *                   lens does not report it (the Viltrox 9 mm);
+ *   0xC2502558 u32  the lens's serial number (the key of its limits; 0: none);
+ *   0xC237F588 s16  focus position in drive units (about -128 at infinity, 480..590 at the
+ *                   near end; larger = nearer), the units of the drive target;
+ *   0xC237C814 u8   the camera's distance scale, 0 near end .. 100 infinity;
+ *   0xC2016DE4 u16  focal length (0.1 mm).
+ * Command 0x48 (lens opcode 0xE6) params: +0 s32 the absolute drive target, +4 u16 speed
+ * (0x3FFF: the stock move to infinity, never clamped).
+ *
+ * v60, the limit ahead of time (v59 learned a limit's position only once the lens had
+ * crossed it: AF ran past the limit and came back). The distance <-> position relation of
+ * this lens at this zoom is learned all the time (every drive command and live-view draw
+ * stores the position seen at the distance seen, one word per distance code, written
+ * atomically), and a limit's position is interpolated from it, a little inside the limit;
+ * the target never goes past it. Until two distances are known, a target past the current
+ * position while at or beyond the limit holds the lens where it is (v59).
+ *
+ * v60/v61, the readout as on EXPEED 7 bodies (the stock box, the stock font) low on the live
+ * view, only
+ * while the focus ring turns (the distance changes with no AF drive command in the last
+ * 0.4 s), gone 1.5 s after it stops. The allowed range is the bright part of the scale.
+ */
+#include <stdint.h>
+
+#define STATE_CELL ((volatile uint32_t *)0xC1836610u)   /* v83: +0x18 of page-0 record 0xC1832D24; +0x10 / +0x14 are the menu framework's block and lock */
+#define POOL_ALLOC ((void *(*)(uint32_t, uint32_t))0x1020DA75u)
+#define POOL_FREE ((uint32_t (*)(void *))0x1020DA87u)          /* the module host's release (0x10211F5E) */
+#define FS_OPEN ((int32_t (*)(const char *, uint32_t, uint32_t))0x102C63D5u)   /* raw open(path, flags, mode) */
+#define FS_TRUNC_WRITE 0x301u               /* the stock settings save's flags (0x1033820A via 0x103382A2): write, create, truncate */
+#define FS_READ ((int32_t (*)(int32_t, void *, uint32_t, uint32_t *))0x102C644Bu)
+#define FS_WRITE ((int32_t (*)(int32_t, const void *, uint32_t, uint32_t *))0x102C647Bu)
+#define FS_CLOSE ((int32_t (*)(int32_t))0x102C63FFu)
+#define RECT ((void (*)(const int32_t *))0x1046E371u)        /* x, y up, w, h, rgba, 0, 0 */
+#define VG_GETI ((int32_t (*)(int32_t))0x10509915u)
+#define VG_SETI ((void (*)(int32_t, int32_t))0x1050989Fu)
+#define VG_BLEND 0x1104
+#define VG_BLEND_SRC 0x2000
+
+#define DIST 0xC2502A70u
+#define SERIAL 0xC2502B90u
+#define POS 0xC237FC88u
+#define SCALE 0xC237CF14u
+#define FOCAL 0xC2016FF4u
+#define MS_CLOCK 0xC18EBB60u
+#define TARGET 0xC180877Cu                  /* render target, 2: the screen layer */
+#define VIEW_KIND 0xC182CF20u               /* 0: photo live view */
+#define UI_PHASE 0xC18233E4u                /* 1 or 2 while the live view is up */
+#define BUSY0 0xC2016B20u                   /* both 0 unless a setting page is over the live view */
+#define BUSY1 0xC2016B14u
+#define AFMODE 0xC237CEF9u                 /* 1 AF-S, 2 AF-C, 4 AF-F (af_tracker.c); v68: the readout only in the others (MF) */
+#define RD8(a) (*(const volatile uint8_t *)(a))
+#define RD16(a) (*(const volatile uint16_t *)(a))
+#define RD32(a) (*(const volatile uint32_t *)(a))
+
+#define MAGIC 0x324C4657u                   /* "WFL2" (v60: the limits' scale positions) */
+#define LENSES 16
+#define SHOW_MS 2500u                       /* after the ring stops */
+#define AF_QUIET_MS 400u                    /* no drive command this long: the ring moved it */
+#define MARGIN 48                           /* inside a limit, distance code x 256 (~1 %) */
+
+#define LV_BOXES 32
+struct lens { uint32_t key; uint16_t near, far; uint8_t nscale, fscale; uint16_t pad; };   /* codes x 256; 0 = no limit */
+struct file { uint32_t magic, on; struct lens l[LENSES]; uint32_t check; };
+struct state {
+    struct file f;
+    uint32_t key, focal;
+    volatile uint32_t map[256];             /* per distance code: d (low 16) | position (high 16), 0 = none */
+    volatile uint8_t scale_at[256];         /* per distance code: the camera's scale there (+1, 0 = none) */
+    int32_t pn, pf;                         /* v59 fallback: positions seen at / past a limit */
+    uint32_t pn_ok, pf_ok;
+    uint32_t last_d, changed_at, drive_at, drawn, last_key, clamped_at, clamps, drawn_at;
+    char text[24];                          /* v94: fl_text's answer (menu, UI task) */
+    uint32_t unloaded;                      /* v99b: made by the live-view draw, the file not read yet */
+    struct {                                /* v98: the Type A level last drawn */
+        int32_t c, s, shift, hidden;        /* the angle drawn (Q14 direction), pitch shift, hidden */
+        uint32_t roll_ink, pitch_ink, reach;
+        uint32_t shown, disp, nbox, used;
+        uint32_t target, mode;              /* display render target byte & geometry mode (0=LCD, 1=EVF, 2=HDMI) */
+        uint32_t *buf;                      /* v101: per box the screen before (U) and after (D) the drawing */
+        struct { int16_t x, y, w, h; uint32_t at; } box[LV_BOXES];   /* x, y (up), w, h; pixels at buf + at */
+    } lv;
+};
+
+static void zero(void *p, uint32_t n) { uint8_t *b = p; while (n--) *b++ = 0; }
+void *memcpy(void *d, const void *src, uint32_t n);
+void *memcpy(void *d, const void *src, uint32_t n)
+{ uint8_t *a = d; const uint8_t *b = src; while (n--) *a++ = *b++; return d; }
+void *memset(void *d, int v, uint32_t n);
+void *memset(void *d, int v, uint32_t n)
+{ uint8_t *a = d; while (n--) *a++ = (uint8_t)v; return d; }
+static void barrier(void) { __asm__ volatile("dmb ish" ::: "memory"); }
+
+static uint32_t check_of(const struct file *f)
+{
+    const uint32_t *w = (const uint32_t *)f;
+    uint32_t s = 0x5A17u;
+    for (uint32_t i = 0; i < (sizeof(*f) - 4u) / 4u; i++) s = (s << 5 | s >> 27) ^ w[i];
+    return s;
+}
+
+static const char PATH[] = "A:\\WL-FOCUS.CFG";
+
+static void load(struct state *s)
+{
+    struct file f;
+    uint32_t got = 0;
+    s->f.magic = MAGIC; s->f.on = 1;
+    int32_t fd = FS_OPEN(PATH, 0, 0);
+    if (fd < 0) return;
+    int32_t r = FS_READ(fd, &f, sizeof(f), &got);
+    FS_CLOSE(fd);
+    if (r == 0 && got == sizeof(f) && f.magic == MAGIC && f.on <= 1u && f.check == check_of(&f)) s->f = f;
+}
+
+static int save(struct state *s)
+{
+    s->f.magic = MAGIC; s->f.check = check_of(&s->f);
+    int32_t fd = FS_OPEN(PATH, FS_TRUNC_WRITE, 0);
+    if (fd < 0) return 0;
+    uint32_t done = 0;
+    int32_t r = FS_WRITE(fd, &s->f, sizeof(s->f), &done);
+    return FS_CLOSE(fd) == 0 && r == 0 && done == sizeof(s->f);
+}
+
+/* The state, loaded on first use (0 when not loaded yet / no memory). fl_drive never
+ * loads, nor (v97) does fl_draw: the file is read by fl_state from the IMU task, the menu or the card loader. */
+static struct state *state(int may_load)
+{
+    struct state *s = (struct state *)*STATE_CELL;
+    if (s) {
+        if (may_load == 1 && s->unloaded) { load(s); barrier(); s->unloaded = 0; }
+        return s;
+    }
+    if (!may_load) return 0;
+    s = POOL_ALLOC(sizeof(struct state) + 16u, 0);
+    if (!s) return 0;
+    zero(s, sizeof(*s));
+    /* v99b: the Type A level (graphics task) may make the state at once, without the card: the
+     * defaults until the IMU task's loader (or the menu) reads the file into it */
+    if (may_load == 1) load(s);
+    else { s->f.magic = MAGIC; s->f.on = 1; s->unloaded = 1; }
+    barrier();
+    /* v90: the live-view draw, the menu and the card loader can all get here first: only one block
+     * becomes the state (compare-and-swap), a loser frees its own and uses the winner's */
+    uint32_t none = 0;
+    if (!__atomic_compare_exchange_n(STATE_CELL, &none, (uint32_t)s, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        POOL_FREE(s);
+        s = (struct state *)none;
+        if (may_load == 1 && s->unloaded) { load(s); barrier(); s->unloaded = 0; }
+        return s;
+    }
+    return s;
+}
+
+static struct lens *lens_of(struct state *s, uint32_t key, int create)
+{
+    if (!key) return 0;
+    for (int i = 0; i < LENSES; i++) if (s->f.l[i].key == key) return &s->f.l[i];
+    if (!create) return 0;
+    for (int i = 0; i < LENSES; i++) if (!s->f.l[i].key || (!s->f.l[i].near && !s->f.l[i].far)) {
+        zero(&s->f.l[i], sizeof(struct lens)); s->f.l[i].key = key; return &s->f.l[i];
+    }
+    for (int i = LENSES - 1; i > 0; i--) s->f.l[i] = s->f.l[i - 1];   /* full: drop the oldest */
+    zero(&s->f.l[0], sizeof(struct lens)); s->f.l[0].key = key;
+    return &s->f.l[0];
+}
+
+/* ---- the distance <-> position map of this lens at this zoom ---------------------- */
+
+static void forget(struct state *s)
+{
+    for (uint32_t i = 0; i < 256u; i++) { s->map[i] = 0; s->scale_at[i] = 0; }
+    s->pn_ok = s->pf_ok = 0;
+}
+
+/* Learn from what the lens reports now; forget on another lens or zoom. Also the v59
+ * fallback bounds (the position seen at or past a limit). */
+static void learn(struct state *s, const struct lens *l)
+{
+    uint32_t key = RD32(SERIAL), focal = RD16(FOCAL);
+    if (key != s->key || focal != s->focal) { s->key = key; s->focal = focal; forget(s); }
+    uint32_t d = RD16(DIST);
+    if (!d) return;
+    int32_t p = (int16_t)RD16(POS);
+    s->map[d >> 8] = (d & 0xFFFFu) | ((uint32_t)(uint16_t)p << 16);
+    s->scale_at[d >> 8] = (uint8_t)(RD8(SCALE) + 1u);
+    if (!l) return;
+    if (l->near && d <= l->near && (!s->pn_ok || p < s->pn)) { s->pn = p; s->pn_ok = 1; }
+    if (l->far && d >= l->far && (!s->pf_ok || p > s->pf)) { s->pf = p; s->pf_ok = 1; }
+}
+
+/* The position at distance code c (x 256), interpolated (or extrapolated from the two
+ * nearest) from the map; 0 if fewer than two distances are known. */
+static int position_at(struct state *s, uint32_t c, int32_t *out)
+{
+    /* v97 (review of PR 50): a limit near the top code (>= 65488 with MARGIN) gave ci 256 and read map[256] */
+    int32_t ci = (int32_t)(c >> 8), a = -1, b = -1;
+    if (ci > 255) ci = 255;
+    uint32_t wa = 0, wb = 0;
+    for (int32_t i = ci; i >= 0 && a < 0; i--) if (s->map[i]) { a = i; wa = s->map[i]; }
+    for (int32_t i = ci + 1; i < 256 && b < 0; i++) if (s->map[i]) { b = i; wb = s->map[i]; }
+    if (a < 0 || b < 0 || (wa & 0xFFFFu) == (wb & 0xFFFFu)) {     /* one side empty: the next one out on the other */
+        if (a < 0 && b >= 0) { for (int32_t i = b + 1; i < 256; i++) if (s->map[i]) { a = i; wa = s->map[i]; break; } }
+        else if (b < 0 && a >= 0) { for (int32_t i = a - 1; i >= 0; i--) if (s->map[i]) { b = i; wb = s->map[i]; break; } }
+        if (a < 0 || b < 0 || (wa & 0xFFFFu) == (wb & 0xFFFFu)) return 0;
+    }
+    int32_t da = (int32_t)(wa & 0xFFFFu), db = (int32_t)(wb & 0xFFFFu);
+    int32_t pa = (int16_t)(wa >> 16), pb = (int16_t)(wb >> 16);
+    *out = pa + (int32_t)(((int64_t)((int32_t)c - da) * (pb - pa)) / (db - da));
+    return 1;
+}
+
+__attribute__((used)) void fl_drive(int32_t *params, uint32_t cmd)
+{
+    struct state *s = state(0);
+    if (!s || cmd != 0x48u || !params) return;
+    s->drive_at = RD32(MS_CLOCK);                 /* AF moves the lens: not the ring */
+    if (!s->f.on) return;
+    struct lens *l = lens_of(s, RD32(SERIAL), 0);
+    struct lens lim = { 0, 0, 0, 0, 0, 0 };
+    if (l) lim = *(volatile struct lens *)l;      /* one snapshot: the menu may rewrite the table */
+    learn(s, (l && lim.key == RD32(SERIAL)) ? &lim : 0);
+    if (!l || lim.key != RD32(SERIAL) || (!lim.near && !lim.far)) return;
+    if (*(volatile uint16_t *)((uint8_t *)params + 4) == 0x3FFFu) return;   /* the stock move to infinity */
+    uint32_t d = RD16(DIST);
+    if (!d) return;
+    int32_t p = (int16_t)RD16(POS), t = params[0], t0 = t, b;
+    if (lim.near) {                               /* nearer = larger position, smaller code */
+        if (position_at(s, lim.near + MARGIN, &b)) { if (t > b) t = b; }
+        else if (s->pn_ok) { if (t > s->pn) t = s->pn; }
+        else if (d <= lim.near && t > p) t = p;
+    }
+    if (lim.far) {
+        if (position_at(s, lim.far > MARGIN ? lim.far - MARGIN : 0, &b)) { if (t < b) t = b; }
+        else if (s->pf_ok) { if (t < s->pf) t = s->pf; }
+        else if (d >= lim.far && t < p) t = p;
+    }
+    if (t != t0) { params[0] = t; s->clamps++; s->clamped_at = RD32(MS_CLOCK); }
+}
+
+/* ---- the distance scale ------------------------------------------------------------- */
+
+/* v61, as the stock MF distance indicator of EXPEED 7 bodies: an outlined box filled from the
+ * near end to the focus position, the near-end flower above its left end, infinity above its
+ * right end and the distance in the camera's own font above its middle. The characters and
+ * the two icons are build-time images (features/photo/focus_lock.py renders them from the
+ * stock UI font) drawn through the stock image entry, as the ready banner; the box with the
+ * stock rectangle entry. The allowed range is marked with amber ticks; the fill turns red
+ * while the distance is outside it. */
+/* v66: each glyph as horizontal runs of the stock-font character (build time, coverage >= 1/2),
+ * drawn with the stock rectangle entry: the image entry never showed on the camera (v61-v65),
+ * rectangles did (v61's box). runs: nd dark (the 1-px edge, under) then n white, {x, y down, w, h}. */
+struct glyph { uint32_t runs; uint16_t n, nd, w, pad; };
+enum { G_DOT = 10, G_M = 11, G_INF = 12, G_FLOWER = 13, GLYPHS = 14 };
+/* v62: only the distance, in the stock font, on the camera's own MF distance scale (the Z30
+ * shows it low in the middle in MF: near-end flower at x 248, infinity at 474, their row at
+ * y ~388 on the 720 x 480 screen, from the user's photo of the camera): centred between them. */
+#define TEXT_CX 361
+/* v63b: above the stock scale, not on its row (the user's photo: at 376 nothing showed; the
+ * stock scale line is at y ~364 with the OK hint below it, which the stock redraws over
+ * anything there). v61's text at 326 was seen on the camera. */
+#define TEXT_Y 361                          /* v65: below the electronic level's circle (to y ~334), above the stock scale's icons (~379) */
+#define REDRAW_MS 300u                      /* while shown, redrawn this often (the stock may draw over it) */
+#define AREA_X (TEXT_CX - 72)
+#define AREA_Y (TEXT_Y - 1)
+#define AREA_W 144                          /* the last glyph's padded buffer included */
+#define AREA_H 26
+
+static void rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba)
+{
+    int32_t r[7] = { x, 480 - y - h, w, h, (int32_t)rgba, 0, 0 };
+    RECT(r);
+}
+
+#define TEXT_WHITE 0xFFFFFFFFu
+#define TEXT_EDGE 0x000000A0u
+static int32_t glyph_draw(const struct glyph *g, int32_t x, int32_t y)
+{
+    const uint8_t *r = (const uint8_t *)g->runs;
+    for (uint32_t i = 0; i < (uint32_t)g->n + g->nd; i++, r += 4)
+        rect(x + r[0], y + r[1], r[2], r[3], i < g->nd ? TEXT_EDGE : TEXT_WHITE);
+    return x + g->w;
+}
+
+static void erase(void)
+{
+    int32_t blend = VG_GETI(VG_BLEND);
+    VG_SETI(VG_BLEND, VG_BLEND_SRC);
+    rect(AREA_X, AREA_Y, AREA_W, AREA_H, 0);
+    VG_SETI(VG_BLEND, blend);
+}
+
+/* 10^(i / 40) x 1000, i = 0..40 */
+static const uint16_t POW[41] = { 1000, 1059, 1122, 1189, 1259, 1334, 1413, 1496, 1585, 1679, 1778, 1884, 1995,
+    2113, 2239, 2371, 2512, 2661, 2818, 2985, 3162, 3350, 3548, 3758, 3981, 4217, 4467, 4732, 5012, 5309, 5623,
+    5957, 6310, 6683, 7079, 7499, 7943, 8414, 8913, 9441, 10000 };
+
+/* Centimetres for a distance code x 256 (cm = 10^(v / 10240)). */
+static uint32_t centimetres(uint32_t v)
+{
+    uint32_t decade = v / 10240u, rest = v % 10240u, i = rest / 256u, frac = rest % 256u;
+    uint32_t m = (POW[i] * (256u - frac) + POW[i + 1] * frac) / 256u;      /* x 1000 */
+    uint32_t cm = m;
+    for (uint32_t k = 0; k < decade && cm < 100000000u; k++) cm *= 10u;
+    return (cm + 500u) / 1000u;
+}
+
+/* The text as glyph indices: 0..9 digits, G_DOT, G_M, G_INF; returns the count. */
+static int32_t text_of(uint32_t d, uint32_t scale, uint8_t *t)
+{
+    int32_t n = 0;
+    if (scale >= 100u) { t[n++] = G_INF; return n; }
+    uint32_t cm = centimetres(d);
+    if (cm >= 9950u) { t[n++] = G_INF; return n; }   /* v97: 99.50..99.99 m rounded to 100 and showed ".0m" */
+    if (cm < 100u) {                         /* 0.45m */
+        t[n++] = 0; t[n++] = G_DOT; t[n++] = (uint8_t)(cm / 10u); t[n++] = (uint8_t)(cm % 10u);
+    } else if (cm < 1000u) {                 /* 2.3m */
+        uint32_t dm = (cm + 5u) / 10u;
+        if (dm >= 100u) { t[n++] = 1; t[n++] = 0; }
+        else { t[n++] = (uint8_t)(dm / 10u); t[n++] = G_DOT; t[n++] = (uint8_t)(dm % 10u); }
+    } else {                                 /* 15m */
+        uint32_t m = (cm + 50u) / 100u;
+        t[n++] = (uint8_t)(m / 10u); t[n++] = (uint8_t)(m % 10u);
+    }
+    t[n++] = G_M;
+    return n;
+}
+
+/* fl_draw(atlas): atlas = the GLYPHS build-time images (the draw stub passes it). */
+__attribute__((used)) void fl_draw(const struct glyph *atlas)
+{
+    if (RD8(TARGET) != 2u || RD8(VIEW_KIND) != 0u || (uint8_t)(RD8(UI_PHASE) - 1u) > 1u || RD32(BUSY0) || RD32(BUSY1)) return;
+    struct state *s = state(0);           /* v97 (review of PR 50): no SD access in the renderer; loaded from the IMU task */
+    if (!s || !atlas) return;
+    uint32_t now = RD32(MS_CLOCK), d = RD16(DIST), scale = RD8(SCALE);
+    struct lens *l = lens_of(s, RD32(SERIAL), 0);
+    learn(s, l);
+    if (!s->last_d) { s->last_d = d; s->changed_at = now - SHOW_MS; }   /* the first sight is not a change */
+    int32_t diff = (int32_t)d - (int32_t)s->last_d;
+    if (d && (diff > 32 || diff < -32)) {
+        s->last_d = d;
+        if (now - s->drive_at >= AF_QUIET_MS) s->changed_at = now;     /* the ring, not AF */
+    }
+    uint32_t mode = RD8(AFMODE);
+    int show = s->f.on && d && now - s->changed_at < SHOW_MS && mode != 1u && mode != 2u && mode != 4u;
+    if (!show) {
+        if (s->drawn) { erase(); s->drawn = 0; }
+        return;
+    }
+    uint8_t t[8];
+    int32_t n = text_of(d, scale, t);
+    uint32_t key = (uint32_t)n;
+    for (int32_t i = 0; i < n; i++) key = key * 13u + t[i];
+    if (s->drawn && key == s->last_key && now - s->drawn_at < REDRAW_MS) return;   /* v63b: and every 150 ms */
+    erase();
+    int32_t w = 0;
+    for (int32_t i = 0; i < n; i++) w += atlas[t[i]].w;
+    int32_t x = TEXT_CX - w / 2;
+    for (int32_t i = 0; i < n; i++) x = glyph_draw(&atlas[t[i]], x, TEXT_Y);
+    s->drawn = 1; s->last_key = key; s->drawn_at = now;
+}
+
+/* ---- the menu ----------------------------------------------------------------------- */
+
+__attribute__((used)) uint32_t fl_menu(uint32_t row)
+{
+    struct state *s = state(1);
+    if (!s) return 0;
+    if (row <= 1u) { s->f.on = row; return (uint32_t)save(s); }
+    uint32_t d = RD16(DIST), key = RD32(SERIAL), scale = RD8(SCALE);
+    if (row == 5u) {                          /* v94: reset all lenses */
+        zero(s->f.l, sizeof(s->f.l));
+        s->pn_ok = s->pf_ok = 0;
+        return (uint32_t)save(s);
+    }
+    if (row == 4u) {                          /* v94: reset this lens */
+        if (!key) return 0;
+        struct lens *l = lens_of(s, key, 0);
+        if (l) zero(l, sizeof(*l));
+        s->pn_ok = s->pf_ok = 0;
+        return (uint32_t)save(s);
+    }
+    if (!d || !key || row > 3u) return 0;     /* the lens reports no distance (or no serial) */
+    struct lens *l = lens_of(s, key, 1);
+    learn(s, l);
+    if (row == 2u) {                          /* near limit: at the near end, none */
+        l->near = scale == 0u ? 0u : (uint16_t)d; l->nscale = (uint8_t)scale;
+        if (l->near && l->far && l->far <= l->near) l->far = 0;
+    } else {                                  /* far limit: at infinity, none */
+        l->far = scale >= 100u ? 0u : (uint16_t)d; l->fscale = (uint8_t)scale;
+        if (l->near && l->far && l->near >= l->far) l->near = 0;
+    }
+    s->pn_ok = s->pf_ok = 0;
+    s->f.on = 1;
+    return (uint32_t)save(s);
+}
+
+__attribute__((used)) uint32_t fl_state(void)
+{
+    struct state *s = state(1);
+    return s ? s->f.on : 1u;
+}
+
+/* ---- v94: the menu's texts ---------------------------------------------------------- */
+
+static char *put_s(char *p, const char *a) { while (*a) *p++ = *a++; return p; }
+static char *put_u(char *p, uint32_t v)
+{ char b[10]; int n = 0; do { b[n++] = (char)('0' + v % 10u); v /= 10u; } while (v); while (n) *p++ = b[--n]; return p; }
+
+/* metres from centimetres: 0.45m, 2.30m, 15.2m, 120m */
+static char *put_m(char *p, uint32_t cm)
+{
+    if (cm < 1000u) { p = put_u(p, cm / 100u); *p++ = '.'; *p++ = (char)('0' + cm / 10u % 10u); *p++ = (char)('0' + cm % 10u); }
+    else if (cm < 10000u) { uint32_t dm = (cm + 5u) / 10u; p = put_u(p, dm / 10u); *p++ = '.'; *p++ = (char)('0' + dm % 10u); }
+    else p = put_u(p, (cm + 50u) / 100u);
+    *p++ = 'm';
+    return p;
+}
+
+__attribute__((used)) const char *fl_text(uint32_t row)
+{
+    struct state *s = state(1);
+    if (!s) return "-";
+    char *p = s->text;
+    uint32_t key = RD32(SERIAL);
+    struct lens *l = lens_of(s, key, 0);
+    if (row == 2u || row == 3u) {
+        uint32_t v = !l ? 0u : row == 2u ? l->near : l->far;
+        if (v) p = put_m(p, centimetres(v)); else p = put_s(p, "-1");
+    } else if (row == 6u) {
+        if (!key) p = put_s(p, "No lens");
+        else {
+            p = put_s(p, "SN "); p = put_u(p, key);
+            uint32_t f = RD16(FOCAL);
+            if (f) { *p++ = ' '; p = put_u(p, (f + 5u) / 10u); p = put_s(p, "mm"); }
+        }
+    } else p = put_s(p, "-");
+    *p = 0;
+    return s->text;
+}
+
+
+/* ---- v98 / v99 / v101: the EXPEED 7 "Type A" virtual horizon --------------------------- */
+/* The stock level (DISP level page, liveview-dual's page 5) is one image: a 228 x 228 picture
+ * drawn by the image entry at (246, 126)..(474, 354) on the 720 x 480 screen, after a clear of
+ * the same box, with a 12 x 12 centre dot image at (354, 234) (QEMU, docs/level-type-a-research.md).
+ * With "Type A" chosen the stub calls fl_level before every image; both stock images are skipped
+ * and, on the circle, Type A is drawn instead (v99, after the user's photos of a Z6III):
+ *   - the horizon: a long line through the screen with a gap in the middle (60..420 px either
+ *     side), rotated with the roll, green within 0.5 deg of level (any multiple of 90 deg);
+ *   - the pitch indicator: two short dashes (17..46 px either side) on the horizon's direction,
+ *     moved across it by the pitch (2 px / deg, up to 30 deg; above the centre when the lens
+ *     points down), green within 0.5 deg;
+ *   - a "+" in the middle, rotated with the roll;
+ *   - faint marks fixed to the camera: ticks above and below (80..104 px) and dashes left and
+ *     right (58..80 px) of the centre.
+ * Lines: stock rectangles (the entry the distance readout uses) under a rotation matrix
+ * (vgLoadMatrix, restored after). Hidden past 55 deg of pitch.
+ *
+ * v101 (camera: icons still lost now and then; a ghost of the level, mostly when a
+ * retractable lens was locked): everything but the horizon's outer parts lies inside the stock
+ * box, which the stock clears before every draw, so only the horizon outside it is saved, in a
+ * few boxes. For each box the screen is read before (U) and after (D) the drawing. Taking it
+ * away puts U back only on pixels that still read exactly D: whatever the stock drew there
+ * since (an icon, a new page) stays. So a snapshot is never stale: it is used however old and
+ * from whatever page (v99 dropped it after 2 s or a DISP change and left the old lines on the
+ * screen, the ghost), and the lines also go when any image is drawn on another DISP page or
+ * with Stock chosen. While the angle stays within LV_STILL of the drawn one and the outer
+ * parts are intact, only the stock box is drawn again (scissored to it): one read per box and
+ * no write, instead of the v99 read and write of 32 boxes on every update (each read waits for
+ * the GPU), which made the 3-in-1 page slow.
+ * Angles from the accelerometer the stock IMU task reads every 50 ms (camera log LV000104):
+ * [IMU_ROOT + 4] + 0x22, s16 x, y, z little endian, 16384 = 1 g, gravity on +x when level;
+ * roll = atan2(y, x) (left tilt negative), pitch = atan2(z, |(x, y)|) (lens up negative). */
+#define IMU_ROOT 0xC1807DDCu
+#define DISP 0xC2016E16u                    /* the DISP page (0xC2016A68 + 0x196) */
+#define VG_MATRIX_MODE 0x1100
+#define VG_PATH_MATRIX 0x1400
+#define VG_SCISSOR_RECTS 0x1106
+#define VG_SCISSORING 0x1115
+#define VG_BLEND_SRC_OVER 0x2001
+#define VG_sRGBA_8888 1
+#define VG_GETMATRIX ((void (*)(float *))0x105097E7u)
+#define VG_LOADMATRIX ((void (*)(const float *))0x105097CFu)
+#define VG_SETIV ((void (*)(int32_t, int32_t, const int32_t *))0x105098DBu)
+#define VG_GETIV ((void (*)(int32_t, int32_t, int32_t *))0x10509969u)
+#define VG_VECTOR_SIZE ((int32_t (*)(int32_t))0x1050992Fu)
+#define VG_READPIXELS ((void (*)(void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t))0x1050A58Du)
+#define VG_WRITEPIXELS ((void (*)(const void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t))0x1050A451u)
+struct lv_geom {
+    int16_t sw, sh;                         /* display width / height */
+    int16_t cx, cy;                         /* level centre (y up) */
+    int16_t bx, by, bw;                     /* stock level clear box */
+    int16_t gap, half, in_, out, plus;      /* horizon / pitch / centre "+" */
+    int16_t tick_a, tick_len;               /* faint vertical ticks */
+    int16_t dash_a, dash_len;               /* faint horizontal dashes */
+    int16_t thick, pitch_px10;              /* bar thickness, pitch px/deg */
+};
+
+static const struct lv_geom LV_GEOMS[3] = {
+    /* 0: LCD (720 x 480, stock circle 228 x 228 at 246,126..474,354) */
+    {  720, 480, 360, 240, 246, 126, 228,  60, 420, 17, 46,  9,  80, 24, 58, 22, 2, 2 },
+    /* 1: EVF (1024 x 768, stock circle 322 x 322 at 351,223..673,545) */
+    { 1024, 768, 512, 384, 351, 223, 322,  85, 600, 24, 65, 13, 114, 34, 82, 31, 3, 3 },
+    /* 2: HDMI (960 x 492, stock circle 228 x 228 at 366,132..594,360) */
+    {  960, 492, 480, 246, 366, 132, 228,  60, 420, 17, 46,  9,  80, 24, 58, 22, 2, 2 },
+};
+
+static const struct lv_geom *lv_g(uint32_t mode)
+{
+    return &LV_GEOMS[mode <= 2u ? mode : 0u];
+}
+
+#define LV_HIDE 550                         /* hidden past 55 deg pitch (deg x 10) */
+#define LV_GREEN 5                          /* 0.5 deg */
+#define LV_STILL 40                         /* |dc| + |ds| (Q14) under ~0.14 deg: the drawn angle stays */
+#define LV_AREA 6000                        /* pixels in one box at most */
+#define LV_PIX 40000                        /* pixels in all boxes at most */
+#define LV_BUF ((2u * LV_PIX + LV_AREA) * 4u)
+#define LV_WHITE 0xFFFFFFFFu
+#define LV_GREEN_INK 0x00FF00FFu
+#define LV_SHADOW 0x00000050u
+#define LV_FAINT 0xFFFFFF60u
+
+static uint32_t isqrt(uint32_t v)
+{
+    uint32_t r = 0, b = 1u << 30;
+    while (b > v) b >>= 2;
+    while (b) { if (v >= r + b) { v -= r + b; r = (r >> 1) + b; } else r >>= 1; b >>= 2; }
+    return r;
+}
+
+/* atan(num / den) in tenths of a degree, den > 0 (|error| < 0.1 deg) */
+static int32_t atan10(int32_t num, int32_t den)
+{
+    int32_t a = num < 0 ? -num : num, neg = num < 0;
+    int32_t flip = a > den, r;
+    int64_t t = flip ? ((int64_t)den << 10) / a : ((int64_t)a << 10) / den;    /* Q10, 0..1024 */
+    r = (int32_t)((450 * t) / 1024 + (t * (1024 - t) * (143565 + 38 * t)) / ((int64_t)1024 * 1024 * 1024));
+    if (flip) r = 900 - r;
+    return neg ? -r : r;
+}
+
+static void lrect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba)
+{
+    int32_t r[7] = { x, y, w, h, (int32_t)rgba, 0, 0 };
+    RECT(r);
+}
+
+/* a horizontal bar from x = a to b at height y, thickness t, in the rotated frame, with its edge */
+static void bar(int32_t a, int32_t b, int32_t y, int32_t t, uint32_t c)
+{
+    lrect(a - 1, y - t / 2 - 1, b - a + 2, t + 2, LV_SHADOW);
+    lrect(a, y - t / 2, b - a, t, c);
+}
+
+/* the screen box (x, y up, w, h) of the horizon from x = a to b (rotated, + margin 4) */
+static void seg_box(const struct lv_geom *g, int32_t c, int32_t sn, int32_t a, int32_t b, int32_t out[4])
+{
+    int32_t lo_x = 1 << 20, hi_x = -(1 << 20), lo_y = 1 << 20, hi_y = -(1 << 20);
+    for (int k = 0; k < 4; k++) {
+        int32_t px = (k & 1) ? b : a, py = (k & 2) ? 4 : -4;
+        int32_t sx = g->cx + ((px * c - py * sn) >> 14);
+        int32_t sy = g->cy + ((px * sn + py * c) >> 14);
+        if (sx < lo_x) lo_x = sx;
+        if (sx > hi_x) hi_x = sx;
+        if (sy < lo_y) lo_y = sy;
+        if (sy > hi_y) hi_y = sy;
+    }
+    out[0] = lo_x - 4; out[1] = lo_y - 4; out[2] = hi_x - lo_x + 8; out[3] = hi_y - lo_y + 8;
+}
+
+static int inside_stock_box(const struct lv_geom *g, int32_t x, int32_t y)
+{
+    return x >= g->bx && x < g->bx + g->bw && y >= g->by && y < g->by + g->bw;
+}
+
+/* adds the screen box of a horizon piece; 0 when the budget is spent */
+static int add_box(struct state *s, const struct lv_geom *g, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g->sw) w = g->sw - x;
+    if (y + h > g->sh) h = g->sh - y;
+    if (w <= 0 || h <= 0) return 1;          /* off the screen: nothing to save */
+    if (x >= g->bx && y >= g->by && x + w <= g->bx + g->bw && y + h <= g->by + g->bw) return 1;   /* inside the stock box */
+    if (s->lv.nbox >= LV_BOXES || (uint32_t)(w * h) > LV_AREA || s->lv.used + (uint32_t)(w * h) > LV_PIX) return 0;
+    s->lv.box[s->lv.nbox].x = (int16_t)x; s->lv.box[s->lv.nbox].y = (int16_t)y;
+    s->lv.box[s->lv.nbox].w = (int16_t)w; s->lv.box[s->lv.nbox].h = (int16_t)h;
+    s->lv.box[s->lv.nbox].at = s->lv.used;
+    s->lv.nbox++; s->lv.used += (uint32_t)(w * h);
+    return 1;
+}
+
+/* the boxes of the horizon outside the stock box: pieces as long as the box budget allows at
+ * this angle (one or two per side near level, more when tilted); the horizon is drawn as far
+ * as boxes could be had (reach) */
+static void level_boxes(struct state *s)
+{
+    static const int16_t LENGTHS[] = { 360, 180, 120, 90, 72, 60, 45, 36, 30, 24 };
+    const struct lv_geom *g = lv_g(s->lv.mode);
+    int32_t o[4], len = 24;
+    s->lv.nbox = 0; s->lv.used = 0; s->lv.reach = (uint32_t)g->gap;
+    if (s->lv.hidden) return;
+    for (uint32_t i = 0; i < sizeof LENGTHS / sizeof LENGTHS[0]; i++) {
+        seg_box(g, s->lv.c, s->lv.s, g->gap, g->gap + LENGTHS[i], o);
+        if (o[2] * o[3] <= LV_AREA) { len = LENGTHS[i]; break; }
+    }
+    for (int32_t a = g->gap; a < g->half; a += len) {
+        int32_t b = a + len > g->half ? g->half : a + len;
+        seg_box(g, s->lv.c, s->lv.s, a, b, o);
+        if (!add_box(s, g, o[0], o[1], o[2], o[3])) return;
+        seg_box(g, s->lv.c, s->lv.s, -b, -a, o);
+        if (!add_box(s, g, o[0], o[1], o[2], o[3])) return;
+        s->lv.reach = (uint32_t)b;
+    }
+}
+
+static uint32_t *under(struct state *s, uint32_t i) { return s->lv.buf + s->lv.box[i].at; }
+static uint32_t *drawn(struct state *s, uint32_t i) { return s->lv.buf + LV_PIX + s->lv.box[i].at; }
+static uint32_t *scratch(struct state *s) { return s->lv.buf + 2u * LV_PIX; }
+
+static void read_box(struct state *s, uint32_t i, uint32_t *to)
+{
+    VG_READPIXELS(to, s->lv.box[i].w * 4, VG_sRGBA_8888, s->lv.box[i].x, s->lv.box[i].y, s->lv.box[i].w, s->lv.box[i].h);
+}
+
+/* one box now: put U back where the screen still shows our drawing (put != 0); returns 1 when
+ * everything outside the stock box still shows it */
+static int level_box_back(struct state *s, uint32_t i, int put)
+{
+    const struct lv_geom *g = lv_g(s->lv.mode);
+    uint32_t *now = scratch(s), *u = under(s, i), *d = drawn(s, i);
+    int32_t x0 = s->lv.box[i].x, y0 = s->lv.box[i].y, w = s->lv.box[i].w, h = s->lv.box[i].h;
+    int intact = 1, changed = 0;
+    read_box(s, i, now);
+    for (int32_t j = 0; j < h; j++)
+        for (int32_t k = 0; k < w; k++) {
+            uint32_t p = (uint32_t)(j * w + k);
+            if (now[p] == d[p]) {
+                if (put && d[p] != u[p]) { now[p] = u[p]; changed = 1; }
+            } else if (!inside_stock_box(g, x0 + k, y0 + j))
+                intact = 0;
+        }
+    if (changed)
+        VG_WRITEPIXELS(now, w * 4, VG_sRGBA_8888, x0, y0, w, h);
+    return intact;
+}
+
+/* take our drawing away (only when the same display target is active; never write across LCD/EVF) */
+static void level_restore(struct state *s)
+{
+    if (s->lv.shown && s->lv.buf && RD8(TARGET) == s->lv.target)
+        for (uint32_t i = 0; i < s->lv.nbox; i++) level_box_back(s, i, 1);
+    s->lv.shown = 0;
+}
+
+static void level_shapes(const struct state *s)
+{
+    const struct lv_geom *g = lv_g(s->lv.mode);
+    float saved[9];
+    int32_t mode = VG_GETI(VG_MATRIX_MODE);
+    VG_SETI(VG_MATRIX_MODE, VG_PATH_MATRIX);
+    VG_GETMATRIX(saved);
+    /* fixed to the camera: faint ticks and dashes around the centre */
+    int32_t ft = g->thick > 2 ? 2 : 1;
+    lrect(g->cx - ft / 2, g->cy + g->tick_a, ft, g->tick_len, LV_FAINT);
+    lrect(g->cx - ft / 2, g->cy - g->tick_a - g->tick_len, ft, g->tick_len, LV_FAINT);
+    lrect(g->cx + g->dash_a, g->cy - ft / 2, g->dash_len, ft, LV_FAINT);
+    lrect(g->cx - g->dash_a - g->dash_len, g->cy - ft / 2, g->dash_len, ft, LV_FAINT);
+    float c = (float)s->lv.c / 16384.0f, sn = (float)s->lv.s / 16384.0f;
+    float m[9] = { c, sn, 0.0f, -sn, c, 0.0f, (float)g->cx, (float)g->cy, 1.0f };
+    VG_LOADMATRIX(m);                        /* absolute: the screen's own coordinates, as the rectangles' */
+    int32_t r = (int32_t)s->lv.reach;
+    if (r > g->gap) { bar(g->gap, r, 0, g->thick, s->lv.roll_ink); bar(-r, -g->gap, 0, g->thick, s->lv.roll_ink); }
+    bar(g->in_, g->out, s->lv.shift, g->thick, s->lv.pitch_ink);
+    bar(-g->out, -g->in_, s->lv.shift, g->thick, s->lv.pitch_ink);
+    bar(-g->plus, g->plus, 0, g->thick, LV_WHITE);
+    lrect(-(g->thick / 2), -g->plus, g->thick, 2 * g->plus, LV_WHITE);
+    VG_LOADMATRIX(saved);
+    VG_SETI(VG_MATRIX_MODE, mode);
+}
+
+/* the drawing, only inside the stock box when boxed (the outer parts are still on the screen) */
+static void level_draw(const struct state *s, int boxed)
+{
+    const struct lv_geom *g = lv_g(s->lv.mode);
+    int32_t blend = VG_GETI(VG_BLEND), scissoring = 0, n = 0, rects[32];
+    if (boxed) {
+        scissoring = VG_GETI(VG_SCISSORING);
+        n = VG_VECTOR_SIZE(VG_SCISSOR_RECTS);
+        if (n < 0 || n > 32) n = 32;
+        if (n) VG_GETIV(VG_SCISSOR_RECTS, n, rects);
+        int32_t box[4] = { g->bx, g->by, g->bw, g->bw };
+        VG_SETIV(VG_SCISSOR_RECTS, 4, box);
+        VG_SETI(VG_SCISSORING, 1);
+    }
+    VG_SETI(VG_BLEND, VG_BLEND_SRC_OVER);
+    level_shapes(s);
+    VG_SETI(VG_BLEND, blend);
+    if (boxed) {
+        VG_SETIV(VG_SCISSOR_RECTS, n, rects);
+        VG_SETI(VG_SCISSORING, scissoring);
+    }
+}
+
+/* returns 0 (LCD), 1 (EVF), 2 (HDMI), or -1 if not the stock virtual-horizon circle */
+static int level_image_mode(const uint8_t *d)
+{
+    if (!d || RD32(d) != 1u) return -1;
+    uint32_t w = RD16(d + 0x14), h = RD16(d + 0x16);
+    uint32_t x1 = RD16(d + 0x18), y1 = RD16(d + 0x1A), x2 = RD16(d + 0x1C), y2 = RD16(d + 0x1E);
+    if (w == 228u && h == 228u && x1 == 246u && y1 == 126u && x2 == 474u && y2 == 354u) return 0;
+    if (w == 322u && h == 322u && x1 == 351u && y1 == 223u && x2 == 673u && y2 == 545u) return 1;
+    if (w == 228u && h == 228u && x1 == 366u && y1 == 132u && x2 == 594u && y2 == 360u) return 2;
+    return -1;
+}
+
+static int is_level_dot(const uint8_t *d)
+{
+    if (!d) return 0;
+    uint32_t w = RD16(d + 0x14), h = RD16(d + 0x16);
+    uint32_t x1 = RD16(d + 0x18), y1 = RD16(d + 0x1A), x2 = RD16(d + 0x1C), y2 = RD16(d + 0x1E);
+    if (w == 12u && h == 12u && x1 == 354u && y1 == 234u && x2 == 366u && y2 == 246u) return 1;
+    if (w == 18u && h == 18u && x1 == 503u && y1 == 375u && x2 == 521u && y2 == 393u) return 1;
+    if (w == 12u && h == 12u && x1 == 474u && y1 == 240u && x2 == 486u && y2 == 252u) return 1;
+    return 0;
+}
+
+static int32_t absl(int32_t v) { return v < 0 ? -v : v; }
+
+/* v102 (camera: Type A read about 0.6 deg off in roll and in pitch while the stock level was
+ * level): the stock's own attitude, the angles its level draws from. The IMU task filters the
+ * accelerometer (16 samples), applies the camera's factory calibration (per axis offset and
+ * gain, cross-axis terms, then an angle correction: 0x1021BA26) and stores three angles,
+ * degrees Q16 in 0..360, at STOCK_ATTITUDE (0xC1D41318 + 0x84; 0x1021C8D8 hands them to the
+ * stock level, 0x104F13E8):
+ *   [0] roll  = atan2(-y, x)   (0x1021B980 is atan2(b, a), checked in Unicorn)
+ *   [1] pitch = atan2(-z, x)   (landscape)
+ *   [2]         atan2(-z, -y)  (portrait: the pitch there)
+ * Ours is the other way round (roll = atan2(y, x), pitch positive with the lens down), so
+ * both change sign. Returns 0 while there is no reading (all zero, QEMU). */
+#define STOCK_ATTITUDE 0xC1D41F9Cu
+#define LV_AGREE 150                        /* v103: 15 deg (x 10); the raw accelerometer reads ~5 deg off in pitch on the camera */
+#define LV_AGREE_COS 259288740              /* cos(15 deg) x 16384^2 */
+#define Q16_DEG(d) ((int32_t)(d) << 16)
+
+static void sincos_q16(int32_t a, int32_t *c, int32_t *s)
+{
+    a %= Q16_DEG(360);
+    if (a < 0) a += Q16_DEG(360);
+    uint32_t quad = ((uint32_t)a + (uint32_t)Q16_DEG(45)) / (uint32_t)Q16_DEG(90);
+    float x = (float)(a - (int32_t)quad * Q16_DEG(90)) * (3.14159265f / 180.0f / 65536.0f);   /* -45..45 deg */
+    float x2 = x * x;
+    float sv = x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f)));
+    float cv = 1.0f - x2 / 2.0f * (1.0f - x2 / 12.0f * (1.0f - x2 / 30.0f));
+    float cc, ss;
+    switch (quad & 3u) {
+    case 0: cc = cv; ss = sv; break;
+    case 1: cc = -sv; ss = cv; break;
+    case 2: cc = -cv; ss = -sv; break;
+    default: cc = sv; ss = -cv; break;
+    }
+    *c = (int32_t)(cc * 16384.0f + (cc < 0 ? -0.5f : 0.5f));
+    *s = (int32_t)(ss * 16384.0f + (ss < 0 ? -0.5f : 0.5f));
+}
+
+/* a stock angle (Q16 deg, 0..360) as a pitch in tenths of a degree, -90..90 (upside down folded) */
+static int32_t folded10(int32_t a)
+{
+    if (a > Q16_DEG(180)) a -= Q16_DEG(360);
+    if (a > Q16_DEG(90)) a = Q16_DEG(180) - a;
+    else if (a < -Q16_DEG(90)) a = -Q16_DEG(180) - a;
+    return (int32_t)(((int64_t)a * 10 + (a < 0 ? -32768 : 32768)) / 65536);
+}
+
+static int stock_angles(int32_t *c, int32_t *s, int32_t *pitch10, uint32_t *roll_ink)
+{
+    const volatile int32_t *at = (const volatile int32_t *)STOCK_ATTITUDE;
+    int32_t roll = at[0], land = at[1], port = at[2];
+    if (!roll && !land && !port) return 0;
+    if ((uint32_t)roll >= (uint32_t)Q16_DEG(360) || (uint32_t)land >= (uint32_t)Q16_DEG(360) ||
+        (uint32_t)port >= (uint32_t)Q16_DEG(360)) return 0;
+    sincos_q16(-roll, c, s);                          /* ours: the other sense */
+    int32_t m = roll % Q16_DEG(90);
+    if (m > Q16_DEG(45)) m = Q16_DEG(90) - m;         /* from the nearest multiple of 90 deg */
+    if (m * 10 <= LV_GREEN * 65536) *roll_ink = LV_GREEN_INK;
+    *pitch10 = -folded10(absl(*c) >= absl(*s) ? land : port);
+    return 1;
+}
+
+__attribute__((used)) uint32_t fl_level(const uint8_t *desc, uint32_t choice)
+{
+    if (!desc) return 0;
+    int mode = level_image_mode(desc);
+    if (mode < 0 && !is_level_dot(desc)) {
+        /* v101: another image on the active level layer while our lines are up on another DISP page
+         * (or with Stock chosen): take them away now, not when the level comes back */
+        struct state *t = state(0);
+        if (t && t->lv.shown && RD8(TARGET) == t->lv.target &&
+            (choice != 1u || RD8(DISP) != t->lv.disp))
+            level_restore(t);
+        return 0;
+    }
+    struct state *s = state(choice == 1u ? 2 : 0);   /* v99b: Type A at once after power on, no card access */
+    if (!s) return 0;
+    if (choice != 1u) {
+        if (mode >= 0) level_restore(s);
+        return 0;
+    }
+    if (mode < 0) return 1;                  /* the stock centre dot (LCD / EVF / HDMI): not with Type A */
+    if (!s->lv.buf) {
+        s->lv.buf = POOL_ALLOC(LV_BUF, 0);
+        if (!s->lv.buf) return 0;            /* no memory: the stock level */
+    }
+    const struct lv_geom *g = lv_g((uint32_t)mode);
+    uint32_t cur_target = RD8(TARGET);
+    int32_t c = 16384, sn = 0, shift = 0, hidden, pitch;
+    uint32_t roll_ink = LV_WHITE, pitch_ink = LV_WHITE, disp = RD8(DISP);
+    /* the accelerometer, uncalibrated (v98): the fallback, and the check of the stock angles */
+    int32_t x = 16384, y = 0, z = 0;
+    uint32_t p = RD32(IMU_ROOT + 4u);
+    if (p >= 0xC0000000u && p < 0xC4000000u) {
+        const volatile int16_t *acc = (const volatile int16_t *)(p + 0x22u);
+        x = acc[0]; y = acc[1]; z = acc[2];
+        if (!x && !y && !z) x = 16384;       /* no reading yet (QEMU has no accelerometer) */
+    }
+    uint32_t n = isqrt((uint32_t)(x * x + y * y));
+    pitch = n ? atan10(z, (int32_t)n) : 900;
+    hidden = pitch > LV_HIDE || pitch < -LV_HIDE || n < 1024u;
+    if (!hidden) {
+        c = (int32_t)(((int64_t)x << 14) / (int32_t)n);
+        sn = (int32_t)(((int64_t)y << 14) / (int32_t)n);
+        int32_t ax = absl(x), ay = absl(y);
+        int32_t off = ax >= ay ? atan10(ay, ax ? ax : 1) : atan10(ax, ay);   /* from the nearest axis */
+        if (off <= LV_GREEN) roll_ink = LV_GREEN_INK;
+    }
+    /* v102: the stock's calibrated angles when they agree with it within LV_AGREE (a sign or
+     * axis the other way round, a stale reading: the accelerometer stays) */
+    int32_t sc, ss, sp;
+    uint32_t sink = LV_WHITE;
+    if (!hidden && stock_angles(&sc, &ss, &sp, &sink) &&
+        (int64_t)sc * c + (int64_t)ss * sn >= (int64_t)LV_AGREE_COS && absl(sp - pitch) <= LV_AGREE) {
+        c = sc; sn = ss; pitch = sp; roll_ink = sink;
+        hidden = pitch > LV_HIDE || pitch < -LV_HIDE;
+    }
+    if (!hidden) {
+        if (pitch <= LV_GREEN && pitch >= -LV_GREEN) pitch_ink = LV_GREEN_INK;
+        int32_t cl = pitch > 300 ? 300 : pitch < -300 ? -300 : pitch;
+        shift = cl * g->pitch_px10 / 10;
+    } else {
+        c = 16384; sn = 0; roll_ink = LV_WHITE;
+    }
+    /* v99b (camera: the stock level still showed): clear the stock level's own box again, so
+     * nothing the stock put into it stays; it is the stock's box, cleared by it before every draw */
+    {
+        int32_t blend = VG_GETI(VG_BLEND);
+        VG_SETI(VG_BLEND, VG_BLEND_SRC);
+        lrect(g->bx, g->by, g->bw, g->bw, 0);
+        VG_SETI(VG_BLEND, blend);
+    }
+    /* v101: about the same angle and the outer parts still on the screen: the box only */
+    if (s->lv.shown && cur_target == s->lv.target && (uint32_t)mode == s->lv.mode &&
+        disp == s->lv.disp && hidden == s->lv.hidden && shift == s->lv.shift &&
+        roll_ink == s->lv.roll_ink && pitch_ink == s->lv.pitch_ink &&
+        absl(c - s->lv.c) + absl(sn - s->lv.s) < LV_STILL) {
+        int intact = 1;
+        for (uint32_t i = 0; i < s->lv.nbox && intact; i++) intact = level_box_back(s, i, 0);
+        if (intact) {
+            if (!hidden) level_draw(s, 1);
+            return 1;
+        }
+    }
+    level_restore(s);
+    s->lv.target = cur_target; s->lv.mode = (uint32_t)mode;
+    s->lv.c = c; s->lv.s = sn; s->lv.shift = shift; s->lv.hidden = hidden;
+    s->lv.roll_ink = roll_ink; s->lv.pitch_ink = pitch_ink;
+    level_boxes(s);
+    for (uint32_t i = 0; i < s->lv.nbox; i++) read_box(s, i, under(s, i));
+    if (!hidden) level_draw(s, 0);
+    for (uint32_t i = 0; i < s->lv.nbox; i++) read_box(s, i, drawn(s, i));
+    s->lv.shown = 1; s->lv.disp = disp;
+    return 1;
+}
+
+__attribute__((naked, used, section(".text.entry"))) void fl_entries(void)
+{
+    __asm__ volatile("b.w fl_drive\n\tb.w fl_draw\n\tb.w fl_menu\n\tb.w fl_state\n\tb.w fl_text\n\tb.w fl_level\n");
+}
