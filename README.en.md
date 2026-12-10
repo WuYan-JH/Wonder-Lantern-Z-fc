@@ -34,6 +34,14 @@ SD card root/
         └── LUT02.YF4
 ```
 
+The download pack contains the 34 built-in Wonder Lantern Z30 looks converted to `.YF4` files in a single `LUT` folder. Pick up to 16 looks. Rename the copies for the slots you want, such as `LUT01.YF4` for slot 1, then copy them to the card's `ZFC/LUT/` folder. The pack includes a bilingual look list and upstream licenses. [Download all 34 photo LUTs](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.6/zfc-photo-luts-34.zip)
+
+### Adding custom shutter sounds
+
+For a single sound, put `SHUTTER.WAV` in the SD card root. To choose between sounds on the camera, create a `SHUTTER` folder in the card root and name the files `1.WAV` through `4.WAV`, for example `SHUTTER/1.WAV`.
+
+Use **8 kHz, mono, 16-bit PCM WAV** files with a standard 44-byte WAV header and a duration of up to approximately 1.08 seconds. In the eighth menu tab, open the shutter sound settings to enable, select, or preview a sound.
+
 ### Using the standard camera menus and shooting functions
 
 Turn the camera off, remove the SD card containing `WL.PATCH`, and turn the camera back on. To keep shooting, insert a regular SD card.
