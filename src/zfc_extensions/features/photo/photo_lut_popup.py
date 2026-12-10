@@ -147,3 +147,17 @@ def sprite_and_palette(image=None):
         return sprite_bytes(), palette_bytes()
     sprite, palette = render(image)
     return sprite, palette_bytes(palette)
+
+
+def pair_palette(palette):
+    """Expand each packed index byte to the color word and alpha halfword for a pixel pair."""
+    colors = struct.unpack('<16I', palette)
+    entries = bytearray(256 * 8)
+    for indices in range(256):
+        a, b = colors[indices & 15], colors[indices >> 4]
+        cb = (((a >> 8) & 255) + ((b >> 8) & 255)) >> 1
+        cr = (((a >> 16) & 255) + ((b >> 16) & 255)) >> 1
+        yuv = (a & 255) | ((b & 255) << 8) | (cb << 16) | (cr << 24)
+        alpha = (a >> 24) | ((b >> 24) << 8)
+        struct.pack_into('<II', entries, indices * 8, yuv, alpha)
+    return bytes(entries)

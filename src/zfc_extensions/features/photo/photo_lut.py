@@ -226,10 +226,13 @@ POP_P_X, POP_P_Y, POP_P_W, POP_P_H = 316, 48, POP_H, POP_W
 PORTRAIT_ORIENTATION = 0x10218AD6
 # plut_draw_popup modes; the popup stays up until POPUP_HOLD_MS after the last LUT work of a shot.
 POP_PAINT, POP_CLEAR, POP_DONE = 0, 1, 2
-POPUP_HOLD_MS = 500
+POPUP_HOLD_MS = 180
+POPUP_MIN_REPAINT_MS = 125
 POPUP_WORK_TIMEOUT_MS = 12000
 POPUP_REPAINT_ROWS = 256
-POPUP_STATE_BYTES = 16  # +0 shown, +4 ms of last paint/work, +8 shape (1=land, 2=port), +12 busy (1 while working)
+# +0 shown, +4 last work, +8 shape, +12 busy; +16 orientation,
+# +20 last repaint, +24 color bank, +28 alpha bank.
+POPUP_STATE_BYTES = 32
 
 # Flash builds (v105): the buffers the code writes live in RAM, in the extension menu block
 # (photo_lut_ui reserves RAM_BYTES at ram_offset). The EG range, the tail included, is
@@ -365,7 +368,13 @@ def _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=0, portra
         'mov r0,r7;bl pop_clear_alpha;'
         f'{c("r8", banks_addr)}ldr r0,[r8,#0];cmp r0,#0;beq pop_sc_b1;cmp r0,r7;beq pop_sc_b1;bl pop_clear_alpha;'
         'pop_sc_b1:ldr r0,[r8,#4];cmp r0,#0;beq pop_shape_ok;cmp r0,r7;beq pop_shape_ok;bl pop_clear_alpha;'
-        f'pop_shape_ok:{c("r0", popup_state)}movs r1,#1;str r1,[r0,#0];{c("r1", MS_CLOCK)}ldr r1,[r1];str r1,[r0,#4];str r4,[r0,#8];movs r1,#1;str r1,[r0,#12];'
+        f'pop_shape_ok:{c("r0", popup_state)}{c("r1", MS_CLOCK)}ldr r1,[r1];str r1,[r0,#4];'
+        'ldr r2,[r0,#0];cbz r2,pop_stamp;ldr r2,[r0,#12];cbz r2,pop_stamp;'
+        'ldr r2,[r0,#16];cmp r2,r5;bne pop_stamp;ldr r2,[r0,#24];cmp r2,r6;bne pop_stamp;'
+        'ldr r2,[r0,#28];cmp r2,r7;bne pop_stamp;ldr r2,[r0,#20];subs r2,r1,r2;'
+        f'cmp r2,#{POPUP_MIN_REPAINT_MS};blo pop_out;'
+        'pop_stamp:str r1,[r0,#20];str r5,[r0,#16];str r6,[r0,#24];str r7,[r0,#28];'
+        'movs r1,#1;str r1,[r0,#0];str r4,[r0,#8];str r1,[r0,#12];'
         f'{c("r0", banks_addr)}'
         'ldr r1,[r0,#0];cmp r1,#0;beq pop_rec0;cmp r1,r7;beq pop_rec_ok;'
         'str r7,[r0,#4];b pop_rec_ok;'
@@ -378,14 +387,8 @@ def _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=0, portra
         f'{c("r5", bitmap_addr)}movs r8,#{POP_H};'
         f'pop_row:mov r9,r6;mov r10,r7;movs r11,#{POP_W // 2};{c("r12", palette_addr)}'
         'pop_pair:ldrb r0,[r5],#1;cmp r0,#0;beq pop_skip;'
-        'and r1,r0,#15;ldr r2,[r12,r1,lsl #2];'
-        'lsrs r1,r0,#4;ldr r3,[r12,r1,lsl #2];'
-        'uxtb r0,r2;'
-        'uxtb r1,r3;orr r0,r0,r1,lsl #8;'
-        'ubfx r1,r2,#8,#8;ubfx r4,r3,#8,#8;add r1,r1,r4;lsrs r1,r1,#1;orr r0,r0,r1,lsl #16;'
-        'ubfx r1,r2,#16,#8;ubfx r4,r3,#16,#8;add r1,r1,r4;lsrs r1,r1,#1;orr r0,r0,r1,lsl #24;'
-        'str r0,[r9],#4;'
-        'lsrs r1,r2,#24;lsrs r4,r3,#24;orr r1,r1,r4,lsl #8;strh r1,[r10],#2;b pop_next;'
+        'add r0,r12,r0,lsl #3;ldmia r0,{r2,r3};'
+        'str r2,[r9],#4;strh r3,[r10],#2;b pop_next;'
         'pop_skip:adds r9,#4;adds r10,#2;'
         'pop_next:subs r11,#1;bne pop_pair;'
         f'mov r0,r6;movw r1,#{POP_W * 2};{n(CACHE_CLEAN)}'
@@ -410,13 +413,9 @@ def _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=0, portra
         f'ldr r4,[sp,#4];mov r9,r6;mov r10,r7;movs r11,#{POP_P_W // 2};{c("r12", palette_addr)}'
         'pop_p_pair:ldrb r0,[r5];add r5,r5,r4;ldrb r1,[r5];add r5,r5,r4;'
         'ldr r2,[sp,#16];lsrs r0,r0,r2;and r0,r0,#15;lsrs r1,r1,r2;and r1,r1,#15;'
-        'orr r2,r0,r1;cmp r2,#0;beq pop_p_skip;'
-        'ldr r2,[r12,r0,lsl #2];ldr r3,[r12,r1,lsl #2];'
-        'uxtb r0,r2;uxtb r1,r3;orr r0,r0,r1,lsl #8;'
-        'ubfx r1,r2,#8,#8;ubfx lr,r3,#8,#8;add r1,r1,lr;lsrs r1,r1,#1;orr r0,r0,r1,lsl #16;'
-        'ubfx r1,r2,#16,#8;ubfx lr,r3,#16,#8;add r1,r1,lr;lsrs r1,r1,#1;orr r0,r0,r1,lsl #24;'
-        'str r0,[r9],#4;'
-        'lsrs r1,r2,#24;lsrs lr,r3,#24;orr r1,r1,lr,lsl #8;strh r1,[r10],#2;b pop_p_next;'
+        'orrs r0,r0,r1,lsl #4;beq pop_p_skip;'
+        'add r0,r12,r0,lsl #3;ldmia r0,{r2,r3};'
+        'str r2,[r9],#4;strh r3,[r10],#2;b pop_p_next;'
         'pop_p_skip:adds r9,#4;adds r10,#2;'
         'pop_p_next:subs r11,#1;bne pop_p_pair;'
         f'mov r0,r6;movs r1,#{POP_P_W * 2};{n(CACHE_CLEAN)}'
@@ -1883,7 +1882,7 @@ def add(plan, downstream=False):
 
     sprite, palette = popup_art.sprite_and_palette(plan.image)
     bitmap_addr = plan.alloc(sprite)
-    palette_addr = plan.alloc(palette)
+    palette_addr = plan.alloc(popup_art.pair_palette(palette))
     ram_offset = control.get('ram_offset')
     if ram_offset is not None:
         # Flash builds: markers for the RAM area in the menu block (ramify, ram_layout).
