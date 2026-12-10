@@ -18,6 +18,8 @@ python patch.py --source 'C:\path\to\Z_fc_0181.bin' --output output\zfc-full-men
 
 只需生成卡补丁时，将已有的 `EG198581.BIN` 和 `EG198581.json` 复制到新的输出目录，使用 `--card --patch-only --menu-tab full` 构建。构建器会拒绝覆盖已有的 `ZFC/WL.PATCH`。
 
+GitHub 发布说明使用[安装模板](release-installation-template.md)，每次发布都附完整的首次安装步骤和已有加载器的更新步骤。
+
 ## 源码目录与仿真测试
 
 | 路径 | 内容 |
