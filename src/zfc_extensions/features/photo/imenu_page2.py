@@ -210,7 +210,7 @@ SIZES = dict(
     imenu_lend=1024, imenu_draw=288, imenu_repoint=64, imenu_cell_step=64,
     imenu_dial0=96, imenu_dial1=96, imenu_dial2=96, imenu_dial3=96,
     imenu_f1_icons=64, imenu_f1_title=256, imenu_f1_mark=64,
-    imenu_up_stock=32, imenu_down_stock=32, imenu_up=384, imenu_down=384,
+    imenu_up_stock=32, imenu_down_stock=32, imenu_up=384, imenu_down=384, imenu_flip=192,
     imenu_f1_up=160, imenu_f1_down=160, imenu_choose=320,
     imenu_avail=128, imenu_avail_stock=48, imenu_left=320, imenu_right=320,
     imenu_left_stock=32, imenu_right_stock=48, imenu_badge=416,
@@ -565,7 +565,17 @@ def add(plan):
         ret:movs r0,#1;pop {{r4,pc}};'''
     codes['imenu_up_stock'] = f'''{c('r0', IMENU)}push {{r4,lr}};movs r4,#0;ldrb r0,[r0,#1];{back(UP[0] + 8)}'''
     codes['imenu_down_stock'] = f'''push {{r4,lr}};{n(CURRENT)}{c('r1', IMENU)}{back(DOWN[0] + 8)}'''
-    for name, edge, step in (('imenu_up', 'bhs', 'adds r1,r5,#6'), ('imenu_down', 'blo', 'subs r1,r5,#6')):
+    # Both grid layouts use the same photo-page state and rebuild operation.
+    codes['imenu_flip'] = f'''push {{r4,lr}};mov r4,r0;cmp r4,#{SLOTS - 1};bhi out;
+        {c('r0', IMENU)}ldrb r0,[r0,#1];cbnz r0,out;
+        {c('r0', NAV_STATE)}ldrb r0,[r0];cbnz r0,out;
+        {c('r0', NAV_BLOCK)}ldr r0,[r0];cmp r0,#{SLOTS};bne out;
+        {n(ensure)}{fn('imenu_state')}cbz r0,out;
+        ldr r1,[r0,#{PAGE}];eor r1,r1,#1;str r1,[r0,#{PAGE}];dmb ish;
+        {c('r0', CURSOR_KEY)}mov r1,r4;{n(SET)}
+        {fn('imenu_labels')}{n(GRID_SUBSTATE)}{n(REBUILD)}movs r0,#1;pop {{r4,pc}};
+        out:movs r0,#0;pop {{r4,pc}};'''
+    for name, edge, step in (('imenu_up', 'bhs', 'adds r0,r5,#6'), ('imenu_down', 'blo', 'subs r0,r5,#6')):
         codes[name] = f'''push {{r4-r7,lr}};sub sp,#4;
             {c('r0', IMENU)}ldrb r0,[r0,#1];cmp r0,#0;bne plain;
             {n(CURRENT)}mov r5,r0;{fn(name + '_stock')}mov r6,r0;
@@ -574,10 +584,7 @@ def add(plan):
             {c('r0', NAV_BLOCK)}ldr r0,[r0];cmp r0,#{SLOTS};bne out;
             cmp r5,#{SLOTS - 1};bhi out;cmp r5,#6;{edge} out;
             {n(CURRENT)}cmp r0,r5;bne out;
-            {n(ensure)}{fn('imenu_state')}cmp r0,#0;beq out;
-            ldr r1,[r0,#{PAGE}];eor r1,r1,#1;str r1,[r0,#{PAGE}];dmb ish;
-            {step};{c('r0', CURSOR_KEY)}{n(SET)}
-            {fn('imenu_labels')}{n(GRID_SUBSTATE)}{n(REBUILD)}movs r6,#0;
+            {step};{fn('imenu_flip')}cbz r0,out;movs r6,#0;
             out:mov r0,r6;add sp,#4;pop {{r4-r7,pc}};
             plain:add sp,#4;pop {{r4-r7,lr}};{back(f[name + '_stock'])}'''
     for name, edge, flip, stay in (('imenu_f1_up', 'bhs', 'movs r1,#6', 'mvn r1,#5'),

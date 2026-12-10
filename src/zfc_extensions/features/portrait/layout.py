@@ -968,6 +968,12 @@ def add(plan):
         raise ValueError('Unexpected i-menu cursor functions')
     state = control['state_offset']
     entry = plan.address
+    flip = plan.features.get('imenu_page2', {}).get('functions', {}).get('imenu_flip')
+    boundary = (
+        f'add r6,r2,r3,lsl #2;mov r0,r6;{n(int(flip, 16) & ~1)}'
+        'cmp r0,#0;mov r0,r6;beq set_cursor;str r0,[r7,#4];b handled;'
+        if flip else 'b place;'
+    )
     code = assemble(f'''push {{r1-r7,lr}};mov r4,r0;cmp r4,#3;bhi stock;
         {n(f['get'])}cmp r0,#0;beq stock;{c('r1', state)}add r5,r0,r1;ldr r0,[r5];cmp r0,#1;bne stock;
         ldr r6,[r5,#{R_MODE}];tst r6,#{MENU_MODE};beq stock;and r6,r6,#3;
@@ -978,15 +984,19 @@ def add(plan):
         movw r1,#{NAV_TURN[1]};cmp r6,#2;bne turned;movw r1,#{NAV_TURN[2]};
         turned:lsl r2,r4,#2;lsr r1,r1,r2;and r1,r1,#15;
         and r2,r0,#3;lsr r3,r0,#2;
-        cmp r1,#0;bne not_up;cmp r3,#0;ite eq;moveq r3,#2;subne r3,r3,#1;b place;
-        not_up:cmp r1,#1;bne not_down;cmp r3,#2;ite eq;moveq r3,#0;addne r3,r3,#1;b place;
+        cmp r1,#0;bne not_up;cmp r3,#0;beq top;subs r3,#1;b place;
+        top:movs r3,#2;b boundary;
+        not_up:cmp r1,#1;bne not_down;cmp r3,#2;beq bottom;adds r3,#1;b place;
+        bottom:movs r3,#0;b boundary;
         not_down:cmp r1,#2;bne left;adds r2,#1;and r2,r2,#3;b place;
-        left:adds r2,#3;and r2,r2,#3;
-        place:add r0,r2,r3,lsl #2;str r0,[r7,#4];{n(CURSOR_SET)}
-        movs r0,#0;pop {{r1-r7,pc}};
+        left:adds r2,#3;and r2,r2,#3;b place;
+        boundary:{boundary}
+        place:add r0,r2,r3,lsl #2;
+        set_cursor:str r0,[r7,#4];{n(CURSOR_SET)}
+        handled:movs r0,#0;pop {{r1-r7,pc}};
         stock:mov r0,r4;pop {{r1-r7,lr}};
         {c('r1', NAV_TABLE)}ldrb r2,[r1];adds r1,r1,#4;add.w r1,r1,r2,lsl #3;
-        ldr.w pc,={NAV_MOVE_RESUME | 1};''', entry, 320)
+        ldr.w pc,={NAV_MOVE_RESUME | 1};''', entry, 352)
     plan.alloc(code)
     plan.edit(NAV_MOVE, jump(NAV_MOVE, entry, len(NAV_MOVE_EXPECTED)), 'Portrait UI: i-menu keys follow the screen', NAV_MOVE_EXPECTED)
     hooks.append(dict(name='menu_keys', site=hex(NAV_MOVE), entry=hex(entry | 1), window=len(NAV_MOVE_EXPECTED)))
