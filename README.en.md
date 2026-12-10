@@ -10,7 +10,7 @@ Support for the **Z fc electronic viewfinder (EVF)** is complete.
 
 ## Installation
 
-If the matching resident loader is already installed, turn the camera off and replace `ZFC/WL.PATCH` on the card with the v2.7 download. If this is your first installation, extract the v2.6 installation ZIP, follow the instructions below to install its `EG198581.BIN` resident loader, and use the v2.7 card patch. [v2.6 installation ZIP](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.6/wonder-lantern-zfc-c181-install.zip)
+For a first-time installation, download the matching v2.6 resident loader `EG198581.BIN` and the v2.7 card patch from the v2.7 release. If you already have the matching loader installed, download only `WL.PATCH`. [Download EG198581.BIN](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.7/EG198581.BIN) · [Download WL.PATCH](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.7/WL.PATCH)
 
 ### First-time installation
 

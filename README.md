@@ -47,7 +47,7 @@
 
 ## 安装与使用
 
-本版适用于 **Nikon Z fc C 1.81**。已装配套加载器的用户，关机后把 v2.7 的 `WL.PATCH` 复制到 SD 卡的 `ZFC/` 目录并覆盖同名文件。首次安装请先从 v2.6 发布页下载配套安装 ZIP，按下面的步骤安装其中的 `EG198581.BIN`，再使用 v2.7 的卡补丁。[v2.6 配套安装包](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.6/wonder-lantern-zfc-c181-install.zip) · [源码构建指南](docs/building.md)
+本版适用于 **Nikon Z fc C 1.81**。首次安装请从 v2.7 发布页下载沿用的 v2.6 常驻加载器 `EG198581.BIN` 和本版的 `WL.PATCH`，然后按下面的步骤操作。已有配套加载器的用户只需下载 `WL.PATCH`。[下载配套 EG198581.BIN](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.7/EG198581.BIN) · [下载本版 WL.PATCH](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.7/WL.PATCH) · [源码构建指南](docs/building.md)
 
 ### 第一次安装
 
