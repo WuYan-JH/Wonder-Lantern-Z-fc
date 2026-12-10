@@ -28,7 +28,7 @@ from ...host.photo_lut import (
     YF4_MAGIC,
     YF4_PAYLOAD_BYTES,
 )
-from . import date_stamp, photo_lut_hud as hud_art, photo_lut_popup as popup_art
+from . import date_stamp, photo_lut_hud as hud_art, photo_lut_log, photo_lut_popup as popup_art, photo_lut_smp
 
 # Stock Z fc C 1.81 addresses
 MS_CLOCK = 0xC18EBB60
@@ -190,6 +190,7 @@ ENTRY_OPEN = 36
 ENTRY_PICKER = 40
 ENTRY_PICKER_ON = 44   # plut_picker_on() -> 1 while the i-menu LUT picker is up
 ENTRY_POPUP_TICK = 48  # plut_popup_tick(): erase the capture dialog after the shot's LUT work
+ENTRY_APPLY = 52       # experimental card-only kernel selector and SMP dispatch
 # The i-menu photo grid (imenu_page2): the picker is drawn only while it shows.
 IMENU_VIEW, IMENU_SUBSTATE, IMENU_NAV_STATE = 3, 0xC182CCE4 + 1, 0xC1831560
 
@@ -574,7 +575,7 @@ def _apply_nv16_src():
         'plut_apply_nv16:push {r4-r11,lr};sub sp,#108;'
         'ldr r4,[r0,#0];ldr r5,[r0,#4];'
         'ldr r1,[r0,#8];str r1,[sp,#8];'
-        'ldr r1,[r0,#12];str r1,[sp,#12];str r1,[sp,#28];'
+        'ldr r1,[r0,#12];str r1,[sp,#12];ldr r2,[r0,#28];tst r2,#2;it ne;movne r1,#0;str r1,[sp,#28];'
         'ldr r1,[r0,#16];str r1,[sp,#0];'
         'ldr r1,[r0,#20];str r1,[sp,#4];'
         'ldr r1,[r0,#44];str r1,[sp,#96];'
@@ -667,7 +668,7 @@ def _apply_nv12_src():
         'plut_apply_nv12:push {r4-r11,lr};sub sp,#140;'
         'ldr r4,[r0,#0];ldr r5,[r0,#4];'
         'ldr r1,[r0,#8];str r1,[sp,#8];'
-        'ldr r1,[r0,#12];str r1,[sp,#12];str r1,[sp,#136];'
+        'ldr r1,[r0,#12];str r1,[sp,#12];ldr r2,[r0,#28];tst r2,#2;it ne;movne r1,#0;str r1,[sp,#136];'
         'ldr r1,[r0,#16];str r1,[sp,#0];'
         'ldr r1,[r0,#20];str r1,[sp,#4];'
         'ldr r1,[r0,#44];str r1,[sp,#36];'
@@ -817,7 +818,6 @@ def _pool_and_load_asm(mipu_buf):
         f'dmb sy;{c("r0", MIPU_MAGIC)}str r0,[r2,#0];dmb sy;'
         'no_mipu_hdr:'
         # Stream 64 MiB payload in 256 KiB chunks directly into image-pool buffer r6.
-        'movs r0,#0;bl plut_draw_popup;'
         f'ldr r0,[r4,#{ST_SHIFT}];cmp r0,#0;bne small_load;'
         'movs r7,#0;'
         f'chunk_loop:{c("r0", YF4_PAYLOAD_BYTES)}cmp r7,r0;bhs chunks_done;'
@@ -826,7 +826,7 @@ def _pool_and_load_asm(mipu_buf):
         f'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];{c("r1", LOAD_CHUNK)}cmp r0,r1;bne read_fail;'
         f'add r0,r6,r7;{c("r1", LOAD_CHUNK)}{n(CACHE_CLEAN_INVALIDATE)}'
         f'{c("r0", LOAD_CHUNK)}add r7,r7,r0;'
-        f'tst r7,#0x003c0000;bne chunk_loop;movs r0,#0;bl plut_draw_popup;movs r0,#1;{n(RTOS_SLEEP)}b chunk_loop;'
+        f'tst r7,#0x003c0000;bne chunk_loop;movs r0,#1;{n(RTOS_SLEEP)}b chunk_loop;'
         # Reduced table (shift s in [sp,#520]): read every (1 << s)-th Cr plane (256 Cb rows of
         # 1 KiB) into the staging chunk after the table, keep every (1 << s)-th Cb row of it.
         # [sp,#512] rows left, [sp,#516] staging, [sp,#524] next table row; r7 = kept planes.
@@ -847,15 +847,14 @@ def _pool_and_load_asm(mipu_buf):
         'sl_word:ldmia r2!,{r6,r10,r11,lr};stmia r1!,{r6,r10,r11,lr};cmp r2,r3;blo sl_word;'
         'ldr r3,[sp,#512];subs r3,#1;str r3,[sp,#512];bne sl_row;'
         'str r1,[sp,#524];adds r7,#1;'
-        f'tst r7,#15;bne sl_plane;movs r0,#0;bl plut_draw_popup;movs r0,#1;{n(RTOS_SLEEP)}b sl_plane;'
+        f'tst r7,#15;bne sl_plane;movs r0,#1;{n(RTOS_SLEEP)}b sl_plane;'
 
         'chunks_done:'
-        f'movs r0,#{POP_DONE};bl plut_draw_popup;'
         f'mov r0,r8;{n(FS_CLOSE)}'
         f'dmb sy;str r5,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];subs r0,r0,r9;str r0,[r4,#{ST_LOAD_MS}];'
         'load_ok:movs r0,#1;b load_exit;'
-        f'read_fail:movs r0,#{POP_DONE};bl plut_draw_popup;mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
+        f'read_fail:mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
         'load_exit:add sp,#548;pop {r4-r11,pc};'
     )
 
@@ -1294,10 +1293,52 @@ def _boot_preview_asm(ensure, plut_get, scan_fn, open_slot_fn, hdr_buf, mipu_buf
     )
 
 
-def _hook_asm(get, state_offset):
-    """photo_lut_hook(r0=args, r1=ctx, r2=site): called from 0x10096F7E gate."""
+def _apply_asm(parallel):
+    if parallel:
+        return 'mov r2,r11;bl lut_select_kernel;'
     return (
-        'photo_lut_hook:push {r4-r11,lr};sub sp,#52;'
+        'cmp r11,#2;beq run_nv12;'
+        + ''.join(f'cmp r1,#{k};bne ap16_{k};bl plut_apply_nv16_s{k};b apply_done;ap16_{k}:' for k in TABLE_SHIFTS[1:])
+        + 'bl plut_apply_nv16;b apply_done;'
+        + 'run_nv12:'
+        + ''.join(f'cmp r1,#{k};bne ap12_{k};bl plut_apply_nv12_s{k};b apply_done;ap12_{k}:' for k in TABLE_SHIFTS[1:])
+        + 'bl plut_apply_nv12;'
+    )
+
+
+def _select_kernel_asm():
+    selector = (
+        'lut_select_kernel:lsl r12,r1,#1;mov.w r3,#0x4000000;lsr r3,r3,r12;'
+        'cmp r2,#2;beq select_nv12;'
+    )
+    for fmt in ('nv16', 'nv12'):
+        selector += f'select_{fmt}:'
+        for shift in TABLE_SHIFTS[1:]:
+            selector += (
+                f'cmp r1,#{shift};bne select_{fmt}_next_{shift};'
+                f'adr.w r1,plut_apply_{fmt}_s{shift};b kernel_selected;select_{fmt}_next_{shift}:'
+            )
+        selector += f'adr.w r1,plut_apply_{fmt};b kernel_selected;'
+    return selector + 'kernel_selected:orr r1,r1,#1;b.w lut_parallel;'
+
+
+def _hook_asm(get, state_offset, parallel=False, log_append=0):
+    """photo_lut_hook(r0=args, r1=ctx, r2=site): called from 0x10096F7E gate."""
+    stack = 68 if log_append else 52
+    begin_time = lambda offset: f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp,#{offset}];' if log_append else ''
+    end_time = lambda offset: (
+        f'{c("r0", MS_CLOCK)}ldr r0,[r0];ldr r1,[sp,#{offset}];subs r0,r0,r1;str r0,[sp,#{offset}];'
+        if log_append else ''
+    )
+    # Tracker slots after the descriptor: popup, table load, LUT (+ cache), cores.
+    log_record = (
+        f'mov r0,r1;mov r1,sp;movs r2,#{R_OK};{n(log_append)}b release_busy;'
+        f'log_failure:mov r2,r0;movs r0,#0;mov r1,sp;{n(log_append)}'
+        if log_append else ''
+    )
+    on_failure = 'log_failure' if log_append else 'release_busy'
+    return (
+        f'photo_lut_hook:push {{r4-r11,lr}};sub sp,#{stack};'
         'mov r4,r0;mov r5,r1;mov r6,r2;'
         f'{n(get)}cmp r0,#0;beq hook_out;'
         f'{c("r1", state_offset)}add r7,r0,r1;'
@@ -1378,9 +1419,19 @@ def _hook_asm(get, state_offset):
         'cmp r0,#0;beq err_mode;cmp r0,#0x100;beq err_trans;cmp r0,#0x200;beq err_mem;'
         'cmp r0,#2;bne uv_cache_done;movs r0,#1;str r0,[sp,#28];'
 
-        # Ensure the 64 MiB .YF4 table for slot r8 is resident in image pool.
-        'uv_cache_done:mov r0,r7;mov r1,r8;bl plut_ensure_loaded;'
-        'cmp r0,#1;bne err_code;'
+        # The primary output owns the popup from the first table read to the last cache clean.
+        # Secondary/preview encodes use the same color transform without touching its lifetime.
+        'uv_cache_done:cmp r9,#0;bne prep_table;'
+        + begin_time(48)
+        + f'movs r0,#{POP_PAINT};bl plut_draw_popup;'
+        + end_time(48)
+        + 'prep_table:'
+        + begin_time(52)
+        + 'mov r0,r7;mov r1,r8;bl plut_ensure_loaded;'
+        'cmp r0,#1;bne finish_work;'
+        + end_time(52)
+        + begin_time(56)
+        +
         f'ldr r0,[r7,#{ST_TABLE}];str r0,[sp,#24];'
 
         # Batch plane cache clean+invalidate once before LUT transform (in 256 KiB chunks).
@@ -1389,30 +1440,33 @@ def _hook_asm(get, state_offset):
         f'ldr r0,[sp,#4];ldr r1,[sp,#40];{c("r2", CACHE_CLEAN_INVALIDATE | 1)}bl plut_cache_range;'
 
         # Apply YF4 transform in place, with the kernel for the loaded table size.
-        f'no_pre_ci:ldr r0,[r7,#{ST_STRENGTH}];cmp r0,#3;it hi;movhi r0,#0;str r0,[sp,#44];'
-        f'ldr r1,[r7,#{ST_SHIFT}];mov r0,sp;cmp r11,#2;beq run_nv12;'
-        + ''.join(f'cmp r1,#{k};bne ap16_{k};bl plut_apply_nv16_s{k};b apply_done;ap16_{k}:' for k in TABLE_SHIFTS[1:])
-        + 'bl plut_apply_nv16;b apply_done;'
-        'run_nv12:'
-        + ''.join(f'cmp r1,#{k};bne ap12_{k};bl plut_apply_nv12_s{k};b apply_done;ap12_{k}:' for k in TABLE_SHIFTS[1:])
-        + 'bl plut_apply_nv12;'
+        'no_pre_ci:ldr r0,[sp,#28];orr r0,r0,#2;str r0,[sp,#28];'
+        f'ldr r0,[r7,#{ST_STRENGTH}];cmp r0,#3;it hi;movhi r0,#0;str r0,[sp,#44];'
+        f'ldr r1,[r7,#{ST_SHIFT}];mov r0,sp;'
+        + _apply_asm(parallel)
+        + ('str r0,[sp,#60];' if log_append else '')
         # Batch plane cache clean once after LUT transform (in 256 KiB chunks).
-        'apply_done:ldr r0,[sp,#28];cbz r0,no_post_cl;'
+        + 'apply_done:ldr r0,[sp,#28];tst r0,#1;beq no_post_cl;'
         f'ldr r0,[sp,#0];ldr r1,[sp,#36];{c("r2", CACHE_CLEAN | 1)}bl plut_cache_range;'
         f'ldr r0,[sp,#4];ldr r1,[sp,#40];{c("r2", CACHE_CLEAN | 1)}bl plut_cache_range;'
-        f'no_post_cl:movs r0,#{R_OK};b record_done;'
+        'no_post_cl:'
+        + end_time(56)
+        + f'movs r0,#{R_OK};'
+        f'finish_work:cmp r9,#0;bne record_done;push {{r0,r1}};movs r0,#{POP_DONE};'
+        'bl plut_draw_popup;pop {r0,r1};b record_done;'
 
         f'err_desc:movs r0,#{R_DESCRIPTOR};b record_done;'
         f'err_mode:movs r0,#{R_MODE};b record_done;'
         f'err_trans:movs r0,#{R_TRANSLATION};b record_done;'
         f'err_mem:movs r0,#{R_MEMORY};b record_done;'
-        'err_code:'
         'record_done:cmp r9,#0;bne release_busy;'
-        f'str r0,[r7,#{ST_CODE}];cmp r0,#{R_OK};bne release_busy;'
+        f'str r0,[r7,#{ST_CODE}];cmp r0,#{R_OK};bne {on_failure};'
         f'{c("r1", MS_CLOCK)}ldr r1,[r1];ldr r2,[sp,#32];subs r1,r1,r2;str r1,[r7,#{ST_MS}];'
         f'ldr r1,[r7,#{ST_COUNT}];adds r1,#1;str r1,[r7,#{ST_COUNT}];'
+        + log_record
+        +
         f'release_busy:dmb sy;movs r0,#0;str r0,[r7,#{ST_BUSY}];'
-        'hook_out:add sp,#52;pop {r4-r11,pc};'
+        f'hook_out:add sp,#{stack};pop {{r4-r11,pc}};'
     )
 
 
@@ -1793,7 +1847,8 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
 
 def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf,
                cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
-               hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, ram_offset=None, portrait_offset=None):
+               hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, ram_offset=None, portrait_offset=None,
+               smp_job=0, log_append=0):
     """Assemble the Photo LUT hook + loader + NV16/NV12 kernels + cache/HUD as one block.
 
     Entry table:
@@ -1814,6 +1869,8 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
     entries = ('photo_lut_hook', 'plut_release_pool', 'plut_ensure_loaded', 'plut_scan_slots',
                'plut_apply_preview', 'plut_slot_name', 'plut_next_slot', 'plut_draw_hud', 'plut_hud_tick',
                'plut_open_slot', 'plut_draw_picker', 'plut_picker_on', 'plut_popup_tick')
+    if smp_job:
+        entries += ('lut_select_kernel',)
     if ram_offset is None:
         table, guards = ''.join(f'b.w {e};' for e in entries), ''
     else:
@@ -1835,7 +1892,7 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
                        f'g_{e}_go:pop {{r0-r5,r12,lr}};b.w {e};')
     src = (
         table + guards
-        + _hook_asm(get, state_offset)
+        + _hook_asm(get, state_offset, parallel=bool(smp_job), log_append=log_append)
         + _pool_and_load_asm(mipu_buf)
         + _slot_cache_and_hud_asm(
             mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
@@ -1844,6 +1901,7 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
         )
         + _blend_asm()
         + ''.join(_apply_nv16_asm(shift) + _apply_nv12_asm(shift) for shift in TABLE_SHIFTS)
+        + (_select_kernel_asm() + photo_lut_smp.assembly(smp_job, CACHE_CLEAN, RTOS_SLEEP) if smp_job else '')
         + _popup_asm(bitmap_addr, palette_addr, banks_addr, popup_state, get=get, portrait_offset=portrait_offset)
         + _check_pages_asm()
     )
@@ -1915,12 +1973,17 @@ def add(plan, downstream=False):
 
     portrait_ctrl = plan.features.get('portrait_ui_control')
     portrait_offset = portrait_ctrl['state_offset'] if portrait_ctrl else None
+    smp_job = log_append = 0
+    if is_card:
+        photo_lut_smp.verify_stock(plan.image)
+        smp_job = plan.alloc(bytes(photo_lut_smp.JOB_BYTES))
+        log_append = photo_lut_log.add(plan, FS_OPEN, FS_CLOSE, CACHE_CLEAN)
     core_addr = plan.address
     core_code = build_core(
         core_addr, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf,
         cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
         hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc, popup_state=popup_state,
-        ram_offset=ram_offset, portrait_offset=portrait_offset,
+        ram_offset=ram_offset, portrait_offset=portrait_offset, smp_job=smp_job, log_append=log_append,
     )
     plan.alloc(core_code)
     hook_addr = core_addr + ENTRY_HOOK
@@ -2002,6 +2065,8 @@ def add(plan, downstream=False):
         camera_verified=False,
     )
     plan.jpeg_encode_hooks = list(getattr(plan, 'jpeg_encode_hooks', ())) + [hook_addr]
+    if log_append:
+        info['log_append'] = hex(log_append | 1)
     if core_owned:
         info['gate'] = 'Core pre-JPEG bus (priority 30)'
     elif not downstream:

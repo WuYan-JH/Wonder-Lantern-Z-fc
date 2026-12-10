@@ -510,15 +510,11 @@ def add(plan, sound=False, menu_tab=False, bitrate=False, aspect=False, zebra=Fa
     else:
         raise ValueError('Missing Z fc native event-map terminator')
 
-    def events(callback, up=None, down=None):
+    def events(callback):
         words = []
         for event, fn, predicate, destination in source_events:
             if event in ACTIVATE_EVENTS:
                 fn, predicate, destination = callback | 1, 0, PAGE_COUNT
-            elif up is not None and event in (0x253, 0x26D):
-                fn, predicate, destination = up | 1, predicate, PAGE_COUNT
-            elif down is not None and event in (0x254, 0x26E):
-                fn, predicate, destination = down | 1, predicate, PAGE_COUNT
             elif fn not in NAVIGATION_CBS:
                 fn, predicate = 0, 0
                 destination = PREV_PAGE if destination == PREV_PAGE else PAGE_COUNT
@@ -527,9 +523,6 @@ def add(plan, sound=False, menu_tab=False, bitrate=False, aspect=False, zebra=Fa
 
     entry_events = events(f['open'])
     owned_events = events(f['action'])
-    scroll_events = {}
-    if plut:
-        scroll_events[pl.PAGE_INDEX] = events(f['action'], up=f['plut_up'], down=f['plut_down'])
 
     dispatch_address = plan.alloc(im.read(setup_header[4], SETUP_STOCK_ROWS * 4) + struct.pack('<I', entry_events))
     if not menu_tab:
@@ -684,8 +677,7 @@ def add(plan, sound=False, menu_tab=False, bitrate=False, aspect=False, zebra=Fa
             struct.pack_into('<I', control, 24, identifiers[i])
             controls.extend(control)
         control_address = plan.alloc(controls)
-        page_events = scroll_events.get(index, owned_events)
-        dispatch = plan.alloc(struct.pack('<' + 'I' * count, *([page_events] * count)))
+        dispatch = plan.alloc(struct.pack('<' + 'I' * count, *([owned_events] * count)))
         layout = bytearray(top_layout if menu_tab and is_root else base_layout)
         struct.pack_into('<I', layout, 0, title)
         if menu_tab and is_root:

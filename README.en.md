@@ -6,15 +6,17 @@ Wonder Lantern Z fc is a firmware extension for the **Nikon Z fc running C 1.81*
 
 Support for the **Z fc electronic viewfinder (EVF)** is complete.
 
+[Read the v2.7 release notes and download the dual-core patch](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/tag/v2.7)
+
 ## Installation
 
-Download the [v2.6 installation ZIP](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.6/wonder-lantern-zfc-c181-install.zip) and extract it on your computer. It contains the matching `EG198581.BIN` resident loader and `ZFC/WL.PATCH` card patch. [v2.6 release notes](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/tag/v2.6)
+If the matching resident loader is already installed, turn the camera off and replace `ZFC/WL.PATCH` on the card with the v2.7 download. If this is your first installation, extract the v2.6 installation ZIP, follow the instructions below to install its `EG198581.BIN` resident loader, and use the v2.7 card patch. [v2.6 installation ZIP](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.6/wonder-lantern-zfc-c181-install.zip)
 
 ### First-time installation
 
 1. On the camera, open **Setup Menu → Firmware version** and confirm that it shows **C 1.81**. Use a fully charged battery and an SD card formatted in the camera. Back up the card before formatting.
 2. Copy only `EG198581.BIN` to the root of the SD card for this first step. Insert the card, turn the camera on, and follow the update prompts under **Setup Menu → Firmware version**. Wait for the update to finish before turning the camera off.
-3. Turn the camera back on and verify that it starts normally and that the firmware version shows a `+WL` suffix. Turn the camera off, put the card back in your computer, and remove `EG198581.BIN` from the root. Copy the ZIP's `ZFC` folder to the root of the card so that the patch is at `ZFC/WL.PATCH`.
+3. Turn the camera back on and verify that it starts normally and that the firmware version shows a `+WL` suffix. Turn the camera off, put the card back in your computer, and remove `EG198581.BIN` from the root. Create a `ZFC` folder on the card and copy the v2.7 `WL.PATCH` into it.
 4. Reinsert the card, turn on the camera, and press **MENU**. The extension menu is the eighth tab. For troubleshooting, check `ZFC/WL.LOG` on the card. `S=01` means the patch loaded successfully.
 
 ### Updating the card patch
@@ -62,7 +64,7 @@ Join **Nikan Zfc固件交流群** on QQ (**1018857819**) to discuss the firmware
 | `m900` | Enables exposures of up to 900 seconds in manual exposure mode. |
 | `skin-soften` | Applies JPEG skin softening with Low, Medium, and Strong levels. Off by default. |
 | `soft-focus` | Applies a White Mist or Black Mist JPEG effect with Low, Medium, and Strong levels. Off by default. |
-| `photo-lut` | Loads a 3D LUT from the SD card for live preview and in-camera JPEGs. Supports up to 16 slots. |
+| `photo-lut` | Loads a 3D LUT from the SD card for live preview and in-camera JPEGs. Capture processing uses both cores when available. Supports up to 16 slots. |
 | `film-grain` | Adds FUJI400 or HP5-style grain to JPEGs with six strength levels. Can also write grain parameters to NEF XMP metadata. |
 | `date-stamp` | Adds a film-style date stamp to JPEGs with five formats, four colors, optional glow, and portrait-aware placement. |
 | `nef-menu` | Select lossless compressed, compressed, or uncompressed NEF. |
@@ -71,7 +73,7 @@ Join **Nikan Zfc固件交流群** on QQ (**1018857819**) to discuss the firmware
 | `af-frame-colour` | Shows white, green, or red focus frames for normal, in-focus, or out-of-focus states. Can be turned off in the extension menu. |
 | `af-tracker` | In Auto-area AF-C, tries to track the first subject acquired on a half-press, with a fallback to the camera's standard AF. |
 | `focus-lock` | Displays a focus-distance scale when the focus ring is turned. Near and far AF limits can be saved by lens serial number. |
-| `iso-double-click` | Double-press the camera's **Fn** button on the shooting screen to toggle Auto ISO for photos and manual-exposure video. |
+| `iso-double-click` | On the shooting screen, press **Fn** twice within one second to toggle Auto ISO for photos and manual-exposure video. |
 | `focal-length` | Displays the current focal length for supported CPU lenses in photo live view. |
 | `video-rot` | Writes video orientation metadata based on the camera's position when recording starts. |
 | `bitrate-slowmo-uncap` | Provides three bitrate settings for supported 4K and 1080p high-quality modes and extends slow-motion recording to 25 minutes. |
