@@ -7,12 +7,14 @@ have been verified by Capstone disassembly against Nikon Z fc C 1.81 (BASE = 0x1
 from importlib.resources import files
 import struct
 
+from ...host.photo_lut import SLOTS as _PLUT_SLOTS
 from ...assembly import assemble, constant as c, invoke as n, jump
 from ...platform import profile as camera_profile
 from ..menu import images
 from ..menu.slots import BLOCKS
 from ..menu.text import TextResources
 from ..sound.settings import CLOSE, FD_CLOSE, MEMSET, OPEN, READ, SET_PATH, SUCCESS
+from .photo_lut_icons import numbered_mask
 from .photo_lut import (
     ENTRY_NAME, ENTRY_NEXT, ENTRY_PICKER, ENTRY_PICKER_ON, ENTRY_PREVIEW,
     VG_BLEND, VG_BLEND_SRC, VG_GETI, VG_IMAGE, VG_RECT, VG_SETI,
@@ -21,6 +23,7 @@ from .photo_lut import (
 _P = camera_profile.get()
 MEMCPY_ARM = _P.natives['memcpy']
 
+LUT_SLOTS = len(_PLUT_SLOTS)  # includes OFF
 GET, SET = 0x1045D964, 0x1045D970
 FIRST_KEY, SLOTS = 0x1039, 12           # Z fc CustomizeImenuStill_*: 0x1039..0x1044
 CURSOR_KEY = 0x3D0A                     # remembered photo i-menu cell
@@ -124,7 +127,7 @@ BORROWS = dict(
     grain=dict(carrier=0x21, kind=0x2E, setting=0x046C, index=0x1D, vkey=0xFE03,
                images=('0', '1', '2')),
     plut=dict(carrier=0x09, kind=0x35, setting=0x1101, index=0x23, vkey=0xFE04,
-              images=tuple(str(k) for k in range(17))),
+              images=tuple(str(k) for k in range(LUT_SLOTS))),
     soft=dict(carrier=0x06, kind=0x16, setting=0x042B, index=0x0B, vkey=0xFE05,
               images=('0', '1', '2', '3', '4', '5', '6')),
     skin=dict(carrier=0x13, kind=0x1A, setting=0x042D, index=0x0E, vkey=0xFE06,
@@ -169,8 +172,6 @@ STAMP_FORMATS = 6
 STAMP_STYLES = 8
 STAMP_STYLE_MAX = STAMP_STYLES - 1
 STAMP_STYLE_FIELD = 8                   # date_stamp_ui.COLOR_FIELD
-from ...host.photo_lut import SLOTS as _PLUT_SLOTS
-LUT_SLOTS = len(_PLUT_SLOTS)
 
 LEFT = (0x103EBA30, bytes.fromhex('274810b500244078'))
 RIGHT = (0x103EBB62, bytes.fromhex('f74810b540782a2806d0'))
@@ -199,10 +200,12 @@ LENT_CARRIER, STRIP_EXT, EXT_DESCS = 44, 52, 56
 BADGE_BOX = 56 + 6 * 48
 STRIP_DIRTY = BADGE_BOX + 8                   # 352: dirty bits (0=plut, 1=grain, 2=soft, 3=skin) flushed on exit
 STRIP_TW = STRIP_DIRTY + 4                    # 356: widest LUT strip title width since strip opened
-STRIP_CNT = STRIP_TW + 4                      # 360: active bottom-row count in LUT strip (1..17)
-STRIP_VALS = STRIP_CNT + 4                    # 364: u8[17] slot numbers in LUT strip (padded to 20 bytes)
-STRIP_BOT_IDS = STRIP_VALS + 20               # 384: u16[17] image IDs in LUT strip (padded to 36 bytes)
-STATE_BYTES = STRIP_BOT_IDS + 36              # 420 bytes
+STRIP_CNT = STRIP_TW + 4
+STRIP_VALS = STRIP_CNT + 4                    # u8 slot per visible LUT, including OFF
+STRIP_BOT_IDS = (STRIP_VALS + LUT_SLOTS + 3) & ~3
+# Give each LUT its own strength descriptor outside the stock strip scratch area.
+STRIP_LUT_TOP = (STRIP_BOT_IDS + LUT_SLOTS * 2 + 3) & ~3
+STATE_BYTES = STRIP_LUT_TOP + LUT_SLOTS * 20
 STATE_SIZES = dict(imenu_state=64, imenu_save=320, imenu_save1=320, imenu_restore=640)
 SIZES = dict(
     imenu_get=128, imenu_build=160, imenu_lookup=64, imenu_labels=512,
@@ -235,6 +238,8 @@ def built_items(**present):
 
 
 def icon_file(key):
+    if key.startswith("plut_") and key[5:].isdigit() and int(key[5:]) > 16:
+        return numbered_mask(int(key[5:]), icon_file)
     return files('zfc_extensions.platform').joinpath(f'imenu_icon_{key}.png').read_bytes()
 
 
@@ -478,14 +483,14 @@ def add(plan):
         b.update(slot_address=cr['slot_address'], stock_descriptor=cr['stock_descriptor'],
                  title_entry=cr['title_entry'], stock_title=cr['stock_title'],
                  refs=cr['refs'], ref_count=cr['ref_count'])
-        values = LUT_SLOTS if item['key'] == 'plut' else len(b['images'])
+        values = len(b['images'])
         b['option_table'] = plan.alloc(b''.join(struct.pack('<2I', k, k) for k in range(values)))
         names = [f"{item['key']}_{suffix}" for suffix in b['images']]
         b['images'] = images.register(plan, [(icon_file(name), images.MASK) for name in names])
-        b['cell_images'] = plan.alloc(b''.join(struct.pack('<5I', k, 0, b['images'] + min(k, len(names) - 1), 0, 0)
+        b['cell_images'] = plan.alloc(b''.join(struct.pack('<5I', k, 0, b['images'] + k, 0, 0)
                                                for k in range(values)))
         b['count'] = values
-        b['strip_ids'] = plan.alloc(struct.pack(f'<{values}H', *(b['images'] + min(k, len(names) - 1) for k in range(values))))
+        b['strip_ids'] = plan.alloc(struct.pack(f'<{values}H', *(b['images'] + k for k in range(values))))
         if item['key'] == 'grain':
             lv_first = images.register(plan, [(icon_file(f'grain_lv_{k}'), images.MASK) for k in range(6)])
             b['bot_ids'] = plan.alloc(struct.pack('<6H', *(lv_first + k for k in range(6))))
@@ -873,7 +878,7 @@ def add(plan):
                 mov r0,r4;add r12,r5,#{ENTRY_NAME + 1};blx r12;
                 add r1,sp,#3;movs r2,#0;
                 pt_cp:ldrb r3,[r0,r2];strb r3,[r1,r2];cmp r3,#0;beq pt_len;
-                adds r2,#1;cmp r2,#16;blo pt_cp;movs r3,#0;strb r3,[r1,r2];
+                adds r2,#1;cmp r2,#19;blo pt_cp;movs r3,#0;strb r3,[r1,r2];
                 pt_len:adds r6,r2,#3;
                 pt_pad:mov r0,sp;
                 {c('r1', IMENU)}ldrb r1,[r1,#0];cmp r1,#2;bne pt_put;
@@ -1015,7 +1020,7 @@ def add(plan):
         )
         cb1_cases += (f"cmp r6,#{by_key['plut']['code']};bne c1_np;"
                       f"cmp r4,#3;bhi c1_out;{n(fns['plut']['plut_get'])}cmp r0,#0;beq c1_out;mov r5,r0;"
-                      f"ldr r2,[r7,#{STRIP_CNT}];cmp r2,#0;beq c1_out;{c('r1', STRIP_TOP)}"
+                      f"ldr r2,[r7,#{STRIP_CNT}];cmp r2,#0;beq c1_out;addw r1,r7,#{STRIP_LUT_TOP};"
                       f"c1_pl:str r4,[r1,#8];adds r1,#20;subs r2,#1;bne c1_pl;"
                       f"ldr r1,[r5,#64];cmp r1,r4;beq c1_out;"
                       f"str r4,[r5,#64];dmb ish;{plut_prev_cb1}"
@@ -1120,7 +1125,7 @@ def add(plan):
             sd_p_ls:add r0,r9,#{STRIP_VALS};{n(fns['plut']['plut_list'])}
             cmp r0,#0;bne sd_p_cnt;movs r0,#1;movs r1,#0;strb r1,[r9,#{STRIP_VALS}];
             sd_p_cnt:str r0,[r9,#{STRIP_CNT}];mov r5,r0;
-            movs r0,#0;movs r1,#0;add r2,r9,#{STRIP_VALS};add r3,r9,#{STRIP_BOT_IDS};{c('r12', b['bot_ids'])}
+            movs r0,#0;movs r1,#0;add r2,r9,#{STRIP_VALS};addw r3,r9,#{STRIP_BOT_IDS};{c('r12', b['bot_ids'])}
             sd_p_map:ldrb r10,[r2,r0];cmp r10,r8;it eq;moveq r1,r0;
             ldrh r10,[r12,r10,lsl #1];strh r10,[r3,r0,lsl #1];
             adds r0,#1;cmp r0,r5;blo sd_p_map;
@@ -1129,9 +1134,9 @@ def add(plan):
             movs r0,#3;{n(STRIP_SET_TYPE)}
             {c('r0', f['imenu_strip_cb4'] | 1)}str r0,[sp];
             {c('r0', f['imenu_strip_cb0'] | 1)}{c('r1', f['imenu_strip_cb1'] | 1)}{c('r2', STRIP_CB2_STOCK)}{c('r3', f['imenu_strip_cb3'] | 1)}{n(STRIP_SET_CBS)}
-            {c('r0', STRIP_TOP)}mov r1,r5;movs r2,#4;movs r3,#1;movs r10,#0;{c('r8', b['top_ids'])}
+            addw r0,r9,#{STRIP_LUT_TOP};mov r1,r5;movs r2,#4;movs r3,#1;movs r10,#0;{c('r8', b['top_ids'])}
             sd_pl:str r2,[r0,#0];strb r3,[r0,#4];str r7,[r0,#8];str r10,[r0,#12];str r8,[r0,#16];adds r0,#20;subs r1,#1;bne sd_pl;
-            movs r0,#0;str r0,[sp];mov r0,r5;movs r1,#1;add r2,r9,#{STRIP_BOT_IDS};{c('r3', STRIP_TOP)}{n(STRIP_SET_ITEMS_2ROW)}
+            movs r0,#0;str r0,[sp];mov r0,r5;movs r1,#1;addw r2,r9,#{STRIP_BOT_IDS};addw r3,r9,#{STRIP_LUT_TOP};{n(STRIP_SET_ITEMS_2ROW)}
             movs r7,#{b['slot']};b sd_finish;sd_np:'''
     plut_finish_title = (
         f"cmp r6,#{by_key['plut']['code']};bne sd_t_std;ldr r0,[sp,#4];{fn('imenu_plut_title')}b sd_t_done;sd_t_std:"

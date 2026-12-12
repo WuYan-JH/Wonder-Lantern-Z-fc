@@ -20,6 +20,7 @@ from zfc_extensions.features.gyro import payload as gyro_evr_payload
 from zfc_extensions.features.gyro import imu_embedding_payload
 from zfc_extensions.features.modules import evr_hook, imu_hook
 from zfc_extensions.features.photo import af_tracker_payload, film_grain_payload, focus_lock_payload
+from zfc_extensions.features.photo.photo_lut_catalog import FS_ENUM
 from zfc_extensions.platform import profile as camera_profile, zfc_181
 
 STOCK_CONTAINER = ROOT.parent / 'firmware' / 'Z_fc_0181.bin'
@@ -375,6 +376,7 @@ class TestZfcM4AndMatrix(unittest.TestCase):
         # Add mocks for native services invoked by the 4 on_load callbacks (without duplicating existing hooks!)
         extra_services = {
             MEMCPY_ARM: lambda: (cam.uc.mem_write(cam.r(UC_ARM_REG_R0), bytes(cam.uc.mem_read(cam.r(UC_ARM_REG_R1), cam.r(UC_ARM_REG_R2)))) or cam.r(UC_ARM_REG_R0)),
+            FS_ENUM: lambda: -1,
             FS_OPEN_3: lambda: -1,
             FS_OPEN_2: lambda: -1,
             FS_CLOSE: lambda: 0,
@@ -642,7 +644,11 @@ class TestZfcM4AndMatrix(unittest.TestCase):
                             bad.append((hex(t), 'ARM_CALL_TO_THUMB'))
                         elif (tb == 1 and t not in thumb_callers) or (tb == 0 and t not in arm_callers):
                             ins = list((md_t if tb else md_a).disasm(eg[t - BASE:t - BASE + 8], t))
-                            if not ins or ins[0].mnemonic not in ('push', 'push.w', 'mrc'):
+                            # The A32 task exit wrapper saves one register at a time.
+                            # Capstone prints STMDB rather than its PUSH alias here.
+                            task_entry = not tb and eg[t - BASE:t - BASE + 20] == bytes.fromhex(
+                                '10002de9 04408de2 00402de9 0cc09fe5 060000ef')
+                            if not task_entry and (not ins or ins[0].mnemonic not in ('push', 'push.w', 'mrc')):
                                 bad.append((hex(t), f'NON_PROLOGUE: {ins[0].mnemonic if ins else "??"}'))
             self.assertEqual(bad, [], f'{label}: invalid BLX targets: {bad}')
 
@@ -684,6 +690,8 @@ class TestZfcM4AndMatrix(unittest.TestCase):
             return False
         self.assertTrue(has_const(plut_slice, 0x102C64A9), 'photo_lut core missing 32-bit FS_SEEK (0x102C64A8)!')
         self.assertFalse(has_const(plut_slice, 0x102C64D7), 'photo_lut core must NOT call 64-bit FS_SEEK (0x102C64D6)!')
+        from test_photo_lut_catalog import check_card_menus
+        check_card_menus(self, patch, report['features'], eg)
 
     def test_11_photo_lut_ensure_loaded_unicorn(self):
         """Live Unicorn execution of plut_ensure_loaded(state, slot=1) against real Z fc ROM:
@@ -726,6 +734,7 @@ class TestZfcM4AndMatrix(unittest.TestCase):
 
         # Build a valid 512-byte YF4 header containing an MP01 MIPU preview block at +0x60
         hdr = bytearray(plut.YF4_HEADER_BYTES)
+        struct.pack_into('<4I', hdr, 0, plut.YF4_MAGIC, 1, plut.YF4_HEADER_BYTES, plut.YF4_PAYLOAD_BYTES)
         struct.pack_into('<II', hdr, plut.MIPU_BLOCK_OFFSET, plut.MIPU_MAGIC, 0x12345678)
 
         def check_sp(u, name):
@@ -770,7 +779,7 @@ class TestZfcM4AndMatrix(unittest.TestCase):
                 file_pos[0] = off
             if out_ptr:
                 u.mem_write(out_ptr, struct.pack('<I', file_pos[0]))
-            return 0
+            return 1  # C 1.81 32-bit seek wrapper at 0x102846E4
 
         def on_fs_read(u):
             fd = u.reg_read(UC_ARM_REG_R0)
