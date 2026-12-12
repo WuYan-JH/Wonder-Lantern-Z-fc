@@ -19,7 +19,10 @@ ORDER = (LUT_SLOTS + 1) * 4
 FILES = ORDER + LUT_SLOTS * 4
 # Some cards expose the long name to the iterator but only accept the 8.3
 # alias when opening it. Keep both paths together as the array is sorted.
-RECORD_BYTES = PATH_BYTES + len(DIRECTORY) + 13
+# C 1.81's 0x220-byte directory record contains a u64 size at +0x218.
+# Keep it with both names so sorting and assigning legacy slots preserve it.
+SIZE_OFFSET = PATH_BYTES + len(DIRECTORY) + 13
+RECORD_BYTES = SIZE_OFFSET + 8
 CATALOG_BYTES = FILES + LUT_SLOTS * RECORD_BYTES
 
 # Append to the LUT menu state, after the native page header copy.
@@ -70,6 +73,8 @@ def assembly(catalog, directory, cache, entry_size, get_state):
         ldrb r1,[r0,#0x20e];tst r1,#0x1e;bne dv_skip;
         {c('r4', catalog)}ldr r5,[r4];cmp r5,#{LUT_SLOTS};bhs dv_stop;
         addw r6,r4,#{FILES};movs r1,#{RECORD_BYTES};mla r6,r5,r1,r6;
+        ldr r1,[r0,#0x218];str r1,[r6,#{SIZE_OFFSET}];
+        ldr r1,[r0,#0x21c];str r1,[r6,#{SIZE_OFFSET + 4}];
         movs r1,#0;strb r1,[r6,#{PATH_BYTES}];
         ldrh r7,[r0,#14];cmp r7,#0;beq dv_short;
         add r7,r0,#14;bl dv_path;

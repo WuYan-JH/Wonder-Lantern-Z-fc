@@ -818,6 +818,8 @@ def _pool_and_load_asm(mipu_buf):
         f'movs r0,#0;str r0,[sp,#536];mov r0,r8;mov r1,r6;movw r2,#{YF4_HEADER_BYTES};add r3,sp,#536;{n(FS_READ)}'
         f'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];cmp r0,#{YF4_HEADER_BYTES};bne read_fail;'
         f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
+        # The file may have been replaced since the header scan.
+        f'ldr r0,[r6];{c("r1", YF4_MAGIC)}cmp r0,r1;bne read_fail;'
         f'{c("r2", mipu_buf)}movs r0,#0;str r0,[r2,#0];dmb sy;'
         f'ldr r0,[r6,#{MIPU_BLOCK_OFFSET}];{c("r1", MIPU_MAGIC)}cmp r0,r1;bne no_mipu_hdr;'
         f'add r0,r6,#{MIPU_BLOCK_OFFSET + 4};adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
@@ -893,6 +895,10 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
     # then draw nothing. Once boot_done (+8) is set, go on to the HUD / picker drawing.
     # Text [0,48), tile label [48,52), window [52,60), then variable slot IDs.
     picker_sp = _round(60 + LUT_SLOTS + 1 + 4, 8) - 4
+    # Card hooks can run before the loader finishes scanning. Neither the
+    # picker nor a preview request may start a second scan or use partial data.
+    preview_miss = 'b ap_fail;' if is_card else 'tst r9,#1;bne ap_fail;movs r0,#0;bl plut_scan_slots;'
+    picker_miss = 'b pk_out;' if is_card else 'movs r0,#0;bl plut_scan_slots;'
     flash_boot = '' if is_card else (
         f'ldr r0,[r4,#8];cmp r0,#0;bne ht_vg;'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];{c("r1", BOOT_LOAD_AFTER_MS)}cmp r0,r1;blo ht_done;'
@@ -946,7 +952,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'lsrs r0,r1,#8;b sc_ret;'
         'sc_try_lock_init:movs r12,#16;'
         'sc_try_lock:ldrex r1,[r4];tst r1,#2;bne sc_busy;'
-        'orr r2,r1,#2;strex r3,r2,[r4];cmp r3,#0;beq sc_locked;'
+        'movs r2,#2;strex r3,r2,[r4];cmp r3,#0;beq sc_locked;'
         'subs r12,#1;bne sc_try_lock;b sc_busy;'
         'sc_locked:dmb sy;'
         'cmp r0,#0;bne sc_start;'
@@ -960,10 +966,19 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'movs r0,#0;str r0,[r6,#0];str r0,[r6,#36];'
         'mov r0,r5;bl plut_open_slot;mov r7,r0;cmp r7,#0;blt sc_empty;'
         'ldr r0,[sp,#4];add r0,r0,#0x100;str r0,[sp,#4];'
+        # A fresh descriptor is already at byte 0. Avoid seeking across each
+        # 64 MiB payload when the directory confirms the expected length.
+        # Keep the original size probe for legacy paths or uncertain metadata.
+        # Capture always rechecks the open file before loading its payload.
+        f'{c("r1", cache_addr + CATALOG_OFFSET)}ldr r1,[r1,r5,lsl #2];cmp r1,#0;beq sc_seek;'
+        # FS_SEEK only reports 32 bits. Do not accept a truncated size.
+        f'ldr r0,[r1,#{catalog.SIZE_OFFSET + 4}];cmp r0,#0;bne sc_bad;'
+        f'ldr r0,[r1,#{catalog.SIZE_OFFSET}];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;beq sc_sized;'
+        'sc_seek:'
         f'mov r0,r7;movs r1,#0;movs r2,#2;mov r3,sp;{n(FS_SEEK)}cmp r0,#{FS_SEEK_OK};bne sc_bad;'
         f'ldr r0,[sp];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;bne sc_bad;'
         f'mov r0,r7;movs r1,#0;movs r2,#0;mov r3,sp;{n(FS_SEEK)}cmp r0,#{FS_SEEK_OK};bne sc_bad;'
-        'ldr r0,[sp,#4];add r0,r0,#0x10000;str r0,[sp,#4];'
+        'sc_sized:ldr r0,[sp,#4];add r0,r0,#0x10000;str r0,[sp,#4];'
         f'{c("r8", hdr_buf)}mov r0,r8;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
         f'movs r0,#0;str r0,[sp,#0];mov r0,r7;mov r1,r8;movw r2,#{YF4_HEADER_BYTES};mov r3,sp;{n(FS_READ)}'
         f'mov r9,r0;mov r0,r7;{n(FS_CLOSE)}'
@@ -1001,7 +1016,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'sc_empty:{c("r0", empty_str)}adds r1,r6,#4;movs r2,#0;'
         'sc_ecp:ldrb r3,[r0,r2];strb r3,[r1,r2];adds r2,#1;cmp r3,#0;bne sc_ecp;'
         'sc_next:adds r5,#1;b sc_loop;'
-        'sc_done:ldr r0,[sp,#4];bl plut_reconcile;lsls r0,r10,#8;orr r0,r0,#1;str r0,[r4,#0];dmb sy;mov r0,r10;'
+        'sc_done:ldr r0,[sp,#4];bl plut_reconcile;lsls r0,r10,#8;orr r0,r0,#1;dmb sy;str r0,[r4,#0];mov r0,r10;'
         'sc_ret:add sp,#16;pop {r4-r10,pc};'
 
         # plut_apply_preview(r0=state, r1=slot, r2=flags) -> r0=1 if applied/OFF, 0 if empty/invalid.
@@ -1022,9 +1037,8 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'ap_ref_ok:movs r7,#1;b ap_refresh;'
         f'ap_slot:cmp r5,#{LUT_SLOTS};bhi ap_fail;'
         f'{c("r6", cache_addr)}ldr r0,[r6,#0];tst r0,#1;bne ap_cached;'
-        'tst r9,#1;bne ap_fail;'
-        'movs r0,#0;bl plut_scan_slots;'
-        f'ap_cached:subs r0,r5,#1;movw r1,#{CACHE_ENTRY_BYTES};mul r0,r0,r1;adds r0,#4;add r6,r6,r0;'
+        f'{preview_miss}'
+        f'ap_cached:dmb ish;subs r0,r5,#1;movw r1,#{CACHE_ENTRY_BYTES};mul r0,r0,r1;adds r0,#4;add r6,r6,r0;'
         'ldr r7,[r6,#0];movs r0,#0;str r0,[r8,#0];dmb sy;'
         'tst r7,#2;beq ap_clr_done;'
         f'adds r0,r6,#40;adds r1,r8,#4;movs r2,#{(MIPU_TOTAL_BYTES - 4) // 4};'
@@ -1157,9 +1171,9 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'cmp r4,#0;bge pk_scan;'
         f'movs r0,#{HUD_ERASE_PICKER};str r0,[r5,#0];dmb sy;b pk_out;'
         f'pk_scan:{c("r6", cache_addr)}ldr r0,[r6,#0];tst r0,#1;bne pk_fmt;'
-        'movs r0,#0;bl plut_scan_slots;'
+        f'{picker_miss}'
         # Format full title "LUT: OFF" or "LUT XX: <custom name>" (up to 42 chars) at sp+0..47.
-        'pk_fmt:mov r0,sp;'
+        'pk_fmt:dmb ish;mov r0,sp;'
         + c('r1', int.from_bytes(b'LUT ', 'little')) + 'str r1,[r0,#0];'
         'cmp r4,#0;bne pk_fmt_slot;'
         + c('r1', int.from_bytes(b'LUT:', 'little')) + 'str r1,[r0,#0];'
@@ -1287,24 +1301,21 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
     )
 
 
-def _boot_preview_asm(ensure, plut_get, scan_fn, open_slot_fn, hdr_buf, mipu_buf, stock_snap):
+def _boot_preview_asm(ensure, plut_get, scan_fn, cache_addr, mipu_buf, stock_snap):
     """Load-time (loader task): populate the LUT header cache once at boot so UI/i-menu
     lookups never touch the SD card, and if a LUT is selected load its MP01/HS01 preview."""
     return (
-        'push {r4-r8,lr};sub sp,#16;'
+        'push {r4-r8,lr};'
         f'{n(ensure)}cmp r0,#0;beq boot_done;'
         f'movs r0,#0;{n(scan_fn)}'
         f'{n(plut_get)}cmp r0,#0;beq boot_done;'
         f'ldr r5,[r0,#{ST_SLOT}];cmp r5,#0;beq boot_done;cmp r5,#{LUT_SLOTS};bhi boot_done;'
-        f'mov r0,r5;{n(open_slot_fn)}mov r8,r0;cmp r8,#0;blt boot_done;'
-        f'{c("r6", hdr_buf)}mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'movs r0,#0;str r0,[sp,#0];mov r0,r8;mov r1,r6;movw r2,#{YF4_HEADER_BYTES};mov r3,sp;{n(FS_READ)}'
-        f'mov r7,r0;mov r0,r8;{n(FS_CLOSE)}'
-        f'cmp r7,#0;bne boot_done;ldr r0,[sp,#0];cmp r0,#{YF4_HEADER_BYTES};bne boot_done;'
-        f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
-        f'ldr r0,[r6,#{MIPU_BLOCK_OFFSET}];{c("r1", MIPU_MAGIC)}cmp r0,r1;bne boot_done;'
+        # The scanner has validated and cached the selected MP01/HS01 block.
+        f'{c("r6", cache_addr)}ldr r0,[r6];tst r0,#1;beq boot_done;dmb sy;'
+        f'subs r0,r5,#1;movw r1,#{CACHE_ENTRY_BYTES};mla r6,r0,r1,r6;adds r6,#4;'
+        'ldr r0,[r6];tst r0,#2;beq boot_done;'
         f'{c("r2", mipu_buf)}movs r0,#0;str r0,[r2,#0];dmb sy;'
-        f'add r0,r6,#{MIPU_BLOCK_OFFSET + 4};adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
+        f'adds r0,r6,#40;adds r1,r2,#4;movs r3,#{(MIPU_TOTAL_BYTES - 4) // 4};'
         'boot_cp:ldr r7,[r0],#4;str r7,[r1],#4;subs r3,#1;bne boot_cp;'
         f'dmb sy;{c("r0", MIPU_MAGIC)}str r0,[r2,#0];dmb sy;'
         f'{c("r4", stock_snap)}ldr r0,[r4,#{SNAP_GEN}];adds r0,#1;str r0,[r4,#{SNAP_GEN}];'
@@ -1318,7 +1329,7 @@ def _boot_preview_asm(ensure, plut_get, scan_fn, open_slot_fn, hdr_buf, mipu_buf
         f'movs r1,#1;cmp r6,#1;it eq;moveq r1,#2;{c("r0", PICTURE_CONTROL_KEY)}{n(PROP_SET)}'
         f'movs r0,#40;{n(RTOS_SLEEP)}'
         f'{c("r0", PICTURE_CONTROL_KEY)}mov r1,r6;{n(PROP_SET)}'
-        'boot_done:movs r0,#1;add sp,#16;pop {r4-r8,pc};'
+        'boot_done:movs r0,#1;pop {r4-r8,pc};'
     )
 
 
@@ -1351,7 +1362,7 @@ def _select_kernel_asm():
     return selector + 'kernel_selected:orr r1,r1,#1;b.w lut_parallel;'
 
 
-def _hook_asm(get, state_offset, parallel=False, log_append=0):
+def _hook_asm(get, state_offset, parallel=False, log_append=0, card_cache=None):
     """photo_lut_hook(r0=args, r1=ctx, r2=site): called from 0x10096F7E gate."""
     stack = 68 if log_append else 52
     begin_time = lambda offset: f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp,#{offset}];' if log_append else ''
@@ -1366,11 +1377,15 @@ def _hook_asm(get, state_offset, parallel=False, log_append=0):
         if log_append else ''
     )
     on_failure = 'log_failure' if log_append else 'release_busy'
+    # Card loader restores settings before it resolves filenames. Until the
+    # catalogue is published, leave the image alone, even with a saved slot.
+    ready = (f'{c("r1", card_cache)}ldr r1,[r1];tst r1,#1;beq hook_out;dmb ish;'
+             if card_cache is not None else '')
     return (
         f'photo_lut_hook:push {{r4-r11,lr}};sub sp,#{stack};'
         'mov r4,r0;mov r5,r1;mov r6,r2;'
         f'{n(get)}cmp r0,#0;beq hook_out;'
-        f'{c("r1", state_offset)}add r7,r0,r1;'
+        f'{ready}{c("r1", state_offset)}add r7,r0,r1;'
         f'ldr r8,[r7,#{ST_SLOT}];cmp r8,#0;bne slot_active;'
         # Slot is OFF: if we still hold a 64 MiB lease and are not busy, release it.
         f'ldr r0,[r7,#{ST_WRAPPER}];cmp r0,#0;beq hook_out;'
@@ -1921,7 +1936,8 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
                        f'g_{e}_go:pop {{r0-r5,r12,lr}};b.w {e};')
     src = (
         table + guards
-        + _hook_asm(get, state_offset, parallel=bool(smp_job), log_append=log_append)
+        + _hook_asm(get, state_offset, parallel=bool(smp_job), log_append=log_append,
+                    card_cache=cache_addr if is_card else None)
         + _pool_and_load_asm(mipu_buf)
         + _slot_cache_and_hud_asm(
             mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
@@ -2111,9 +2127,8 @@ def add(plan, downstream=False):
     if is_card:
         # Card builds: at load, populate the LUT title/preview cache on the loader task
         # so UI/i-menu lookups never open files, then load the active slot's preview.
-        open_addr = core_addr + ENTRY_OPEN
         boot = plan.alloc(bytes(BOOT_BYTES))
-        plan.put(boot, assemble(_boot_preview_asm(ensure, plut_get, scan_addr, open_addr, hdr_buf, mipu_buf, stock_snap), boot, BOOT_BYTES))
+        plan.put(boot, assemble(_boot_preview_asm(ensure, plut_get, scan_addr, cache_addr, mipu_buf, stock_snap), boot, BOOT_BYTES))
         plan.on_load(boot)
         info.update(boot_preview=hex(boot | 1), boot_buffer=hex(hdr_buf), slot_cache=hex(cache_addr),
                     stock_snap=hex(stock_snap), mipu_buf=hex(mipu_buf))

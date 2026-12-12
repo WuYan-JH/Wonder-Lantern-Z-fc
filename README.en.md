@@ -25,13 +25,14 @@ If the camera already has the matching resident loader, turn it off and replace 
 
 ### Adding photo LUTs
 
-**Experimental directory scan (source build, pending camera testing)**
+**Experimental directory scan (source build, initial testing on a Z fc)**
 
 Keep the original English filenames in `ZFC/LUT/` and restart after adding or removing files. The eighth tab and photo i-menu share the list. An empty directory shows only OFF. Replace only the card patch. If you use the short name `WL.PAT`, keep higher-priority `WL.PATCH` and `WL~1.PAT` out of the same folder.
 
 - At startup, the patch checks the size and header signature of the first 64 visible `.YF4` candidates in directory order. It skips subdirectories. Use printable ASCII filenames up to 116 characters. Longer or non-ASCII names require an accessible 8.3 alias.
 - Numbered files keep their slots. Other files fill free slots in ASCII filename order. The list uses the embedded title or the filename stem, and keeps duplicate titles as separate entries. Moving or renaming the selected file can reset the selection to OFF.
-- When the list is empty, the OFF row shows scan counts. D counts candidates, O counts opened files, S counts files that passed the size and seek checks, and R counts full header reads.
+- At startup, the patch reads only file headers and skips seeking to the end of a file when the directory reports the expected size. Photos taken before the scan finishes receive no LUT. The patch checks the file size and signature again when it loads the selected LUT for capture.
+- When the list is empty, the OFF row shows scan counts. D counts candidates, O counts opened files, S counts files that passed the size check, and R counts full header reads.
 - Run `python -m unittest discover -s tests -p test_photo_lut_catalog.py` with the project dependencies to test the catalogue without camera firmware. The full integration test also runs the C 1.81 directory, seek and read wrappers.
 
 **Published v2.7 patch**
