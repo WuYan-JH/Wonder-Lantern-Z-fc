@@ -47,14 +47,14 @@ HSL_EF_GAIN = 1.25       # Measured dY = 1.25 * (E*Cb + F*Cr) / 256 on Z30 hardw
 # amplifying per-channel TONE_LUT chroma splits while leaving CMAT and pure luma 1.0x.
 STOCK_Y2C_BOOST = 1.8
 
-LUT_SLOTS = 16
+LUT_SLOTS = 64  # bounded menu, filename and preview caches
 SLOTS = ('OFF',) + tuple(f'LUT {i:02d}' for i in range(1, LUT_SLOTS + 1))
-# 1..16 -> A:\ZFC\LUT\LUT01.YF4 .. LUT16.YF4 (1..9 fall back to legacy LUT1..LUT9.YF4)
+# Numbered aliases 1..64 -> A:\ZFC\LUT\LUT01.YF4 .. LUT64.YF4 (1..9 fall back to legacy LUT1..LUT9.YF4)
 LUT_NAME_BYTES = 32
 
 
 def slot_filename(slot):
-    """Canonical .YF4 filename for a 1-based LUT slot (LUT01.YF4 .. LUT16.YF4)."""
+    """Canonical .YF4 filename for a 1-based LUT slot (LUT01.YF4 .. LUT64.YF4)."""
     return f'LUT{int(slot):02d}.YF4'
 
 

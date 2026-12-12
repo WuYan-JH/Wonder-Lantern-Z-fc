@@ -6,7 +6,7 @@ Ports the 64 MiB pre-expanded YUV 3D LUT (.YF4) lookup architecture from
 WonderLantern Z6-Testflight onto Z30's verified pre-JPEG encode gateway:
   - Runs BEFORE film-grain and date-stamp when combined on 0x10096F7E.
   - Allocates one reusable 64 MiB buffer from Z30's 845 MiB image pool
-    (0x100CC1EE) and streams A:\\ZFC\\LUT\\LUT1..4.YF4 in 256 KiB chunks.
+    (0x100CC1EE) and streams A:\\ZFC\\LUT\\*.YF4 in 256 KiB chunks.
   - Hooks stock pool deactivation 0x100CC3EC to automatically release the
     64 MiB lease before mode switches (Photo <-> Video <-> Playback) so
     teardown never blocks and stale pool pointers are never dereferenced.
@@ -28,6 +28,7 @@ from ...host.photo_lut import (
     YF4_MAGIC,
     YF4_PAYLOAD_BYTES,
 )
+from . import photo_lut_catalog as catalog
 from . import date_stamp, photo_lut_hud as hud_art, photo_lut_log, photo_lut_popup as popup_art, photo_lut_smp
 
 # Stock Z fc C 1.81 addresses
@@ -37,6 +38,9 @@ CACHE_CLEAN_INVALIDATE = 0x1020449C
 CACHE_CLEAN = 0x1020442C
 FS_OPEN = 0x102C63D4
 FS_READ = 0x102C644A
+# Op 0x0A dispatches to 0x102846E4. It stores the position via r3 and returns
+# 1 on success, 0 on failure. Op 0x08 (read) instead returns zero on success.
+FS_SEEK_OK = 1
 FS_SEEK = 0x102C64A8         # op 0x0A: 32-bit 4-arg seek(fd, offset_u32, whence, &out_pos)
 FS_CLOSE = 0x102C63FE
 
@@ -129,7 +133,7 @@ R_POOL_RANGE = 11
 R_POOL_PAGE = 12
 R_POOL_ALLOC = R_POOL_NO_AVAIL
 
-CORE_BYTES = 12288
+CORE_BYTES = 14336
 GATE_BYTES = 256
 TEARDOWN_GATE_BYTES = 160
 MIPU_HOOK_BYTES = 3584
@@ -172,7 +176,8 @@ PREVIEW_MIX_QUARTERS = 2       # 50% MIPU live-view mix scaling (clamped to >=1/
 #   +4   char[32]   NUL-terminated ASCII custom title (from YF4 header +48..+79)
 #   +36  u8[408]    MP01 (144 B) + optional HS01 (264 B) preview blocks (from YF4 header +0x60)
 CACHE_ENTRY_BYTES = 4 + LUT_NAME_BYTES + MIPU_TOTAL_BYTES  # 444
-CACHE_BYTES = 4 + LUT_SLOTS * CACHE_ENTRY_BYTES            # 7108
+CATALOG_OFFSET = 4 + LUT_SLOTS * CACHE_ENTRY_BYTES
+CACHE_BYTES = CATALOG_OFFSET + catalog.CATALOG_BYTES
 HUD_STATE_BYTES = 16  # +0 phase (0=IDLE, 1=SHOWING, 2=ERASE, 3=PICKER, 4=ERASE_PICKER), +4 shown_ms, +8 boot_done, +12 pad
 BOOT_LOAD_AFTER_MS = 3000
 
@@ -793,7 +798,7 @@ def _pool_and_load_asm(mipu_buf):
         f'pool_scan_fail:ldr r0,[sp,#528];adds r0,#1;str r0,[sp,#528];cmp r0,#{len(TABLE_SHIFTS)};blo tier_loop;'
         'mov r0,r9;b load_exit;'
 
-        # Open A:\ZFC\LUT\LUT%02d.YF4 (or legacy LUT%d.YF4 for 1..9) via shared helper.
+        # Use the same path as the header cache and live preview.
         'do_sd_load:'
         f'movs r0,#0;str r0,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r9,[r0];'
@@ -801,10 +806,12 @@ def _pool_and_load_asm(mipu_buf):
         f'mov r8,r0;cmp r8,#0;bge open_ok;movs r0,#{R_FS_OPEN};b load_exit;'
         'open_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#2;add r3,sp,#536;{n(FS_SEEK)}'
+        f'cmp r0,#{FS_SEEK_OK};bne read_fail;'
         f'ldr r0,[sp,#536];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;beq size_ok;'
         f'mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_SIZE};b load_exit;'
         'size_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#0;add r3,sp,#536;{n(FS_SEEK)}'
+        f'cmp r0,#{FS_SEEK_OK};bne read_fail;'
         # Read 512-byte header into 64B-aligned pool buffer r6 with cache maintenance (FS_READ uses DMA!),
         # then extract optional 'MP01' MIPU preview block at +0x60 before streaming the 64 MiB payload.
         f'mov r0,r6;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
@@ -836,7 +843,7 @@ def _pool_and_load_asm(mipu_buf):
         'sl_plane:ldr r0,[sp,#520];mov.w r1,#256;lsrs r1,r1,r0;cmp r7,r1;bhs chunks_done;'
         f'lsl r1,r7,r0;lsls r1,r1,#18;add r1,r1,#{YF4_HEADER_BYTES};'
         f'movs r0,#0;str r0,[sp,#536];mov r0,r8;movs r2,#0;add r3,sp,#536;{n(FS_SEEK)}'
-        'cmp r0,#0;bne read_fail;'
+        f'cmp r0,#{FS_SEEK_OK};bne read_fail;'
         f'ldr r0,[sp,#516];{c("r1", LOAD_CHUNK)}{n(CACHE_CLEAN_INVALIDATE)}'
         f'movs r0,#0;str r0,[sp,#536];mov r0,r8;ldr r1,[sp,#516];{c("r2", LOAD_CHUNK)}add r3,sp,#536;{n(FS_READ)}'
         f'cmp r0,#0;bne read_fail;ldr r0,[sp,#536];{c("r1", LOAD_CHUNK)}cmp r0,r1;bne read_fail;'
@@ -861,7 +868,7 @@ def _pool_and_load_asm(mipu_buf):
 
 def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
                             font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
-                            hud_pixels=0, hud_desc=0, picker_desc=0):
+                            directory, hud_pixels=0, hud_desc=0, picker_desc=0):
     """Shared slot open/scan/preview/name/step helpers + flicker-free OpenVG live-view HUD & Picker."""
     hx, hy, hw, hh = hud_art.HUD_X, hud_art.HUD_Y, hud_art.HUD_W, hud_art.HUD_H
     htx, hty = hud_art.HUD_TEXT_X, hud_art.HUD_TEXT_Y
@@ -884,6 +891,8 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
 
     # Direct builds: once, BOOT_LOAD_AFTER_MS into the UI, load the saved LUT's preview; until
     # then draw nothing. Once boot_done (+8) is set, go on to the HUD / picker drawing.
+    # Text [0,48), tile label [48,52), window [52,60), then variable slot IDs.
+    picker_sp = _round(60 + LUT_SLOTS + 1 + 4, 8) - 4
     flash_boot = '' if is_card else (
         f'ldr r0,[r4,#8];cmp r0,#0;bne ht_vg;'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];{c("r1", BOOT_LOAD_AFTER_MS)}cmp r0,r1;blo ht_done;'
@@ -898,11 +907,17 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
     )
 
     return (
-        # plut_open_slot(r0=slot 1..16) -> r0=fd (<0 on failure).
-        # Tries A:\ZFC\LUT\LUT%02d.YF4 first; falls back to legacy LUT%d.YF4 for 1..9.
-        'plut_open_slot:push {r4,lr};sub sp,#24;mov r4,r0;'
+        catalog.assembly(cache_addr + CATALOG_OFFSET, directory, cache_addr, CACHE_ENTRY_BYTES, plut_get)
+        # Resolve exactly the file used for this row. Preserve numbered probing
+        # on older cards where the directory service returns no candidates.
+        + 'plut_open_slot:push {r4,lr};sub sp,#24;mov r4,r0;'
         f'cmp r4,#1;blo os_fail;cmp r4,#{LUT_SLOTS};bhi os_fail;'
-        'mov r0,sp;'
+        f'{c("r0", cache_addr + CATALOG_OFFSET)}ldr r1,[r0];cmp r1,#0;beq os_legacy;'
+        'ldr r0,[r0,r4,lsl #2];cmp r0,#0;beq os_fail;'
+        f'mov r4,r0;movs r1,#0;movs r2,#0x20;{n(FS_OPEN)}cmp r0,#0;bge os_done;'
+        f'ldrb r1,[r4,#{catalog.PATH_BYTES}];cmp r1,#0;beq os_fail;'
+        f'add r0,r4,#{catalog.PATH_BYTES};movs r1,#0;movs r2,#0x20;{n(FS_OPEN)}b os_done;'
+        'os_legacy:mov r0,sp;'
         + c('r1', int.from_bytes(b'A:\\Z', 'little')) + 'str r1,[r0,#0];'
         + c('r1', int.from_bytes(b'FC\\L', 'little')) + 'str r1,[r0,#4];'
         + c('r1', int.from_bytes(b'UT\\L', 'little')) + 'str r1,[r0,#8];'
@@ -938,16 +953,23 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'tst r1,#1;beq sc_start;'
         'str r1,[r4];dmb sy;lsrs r0,r1,#8;b sc_ret;'
         'sc_busy:clrex;ldr r0,[r4,#0];lsrs r0,r0,#8;b sc_ret;'
-        'sc_start:movs r5,#1;movs r10,#0;'
+        # Four u8 scan counts at sp+4. Each is bounded by LUT_SLOTS.
+        'sc_start:bl plut_discover;str r0,[sp,#4];movs r5,#1;movs r10,#0;'
         f'sc_loop:cmp r5,#{LUT_SLOTS};bhi sc_done;'
         f'subs r0,r5,#1;movw r1,#{CACHE_ENTRY_BYTES};mul r0,r0,r1;adds r0,#4;add r6,r4,r0;'
         'movs r0,#0;str r0,[r6,#0];str r0,[r6,#36];'
         'mov r0,r5;bl plut_open_slot;mov r7,r0;cmp r7,#0;blt sc_empty;'
+        'ldr r0,[sp,#4];add r0,r0,#0x100;str r0,[sp,#4];'
+        f'mov r0,r7;movs r1,#0;movs r2,#2;mov r3,sp;{n(FS_SEEK)}cmp r0,#{FS_SEEK_OK};bne sc_bad;'
+        f'ldr r0,[sp];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;bne sc_bad;'
+        f'mov r0,r7;movs r1,#0;movs r2,#0;mov r3,sp;{n(FS_SEEK)}cmp r0,#{FS_SEEK_OK};bne sc_bad;'
+        'ldr r0,[sp,#4];add r0,r0,#0x10000;str r0,[sp,#4];'
         f'{c("r8", hdr_buf)}mov r0,r8;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
         f'movs r0,#0;str r0,[sp,#0];mov r0,r7;mov r1,r8;movw r2,#{YF4_HEADER_BYTES};mov r3,sp;{n(FS_READ)}'
         f'mov r9,r0;mov r0,r7;{n(FS_CLOSE)}'
         f'cmp r9,#0;bne sc_empty;ldr r0,[sp,#0];cmp r0,#{YF4_HEADER_BYTES};bne sc_empty;'
         f'mov r0,r8;movw r1,#{YF4_HEADER_BYTES};{n(CACHE_CLEAN_INVALIDATE)}'
+        'ldr r0,[sp,#4];add r0,r0,#0x1000000;str r0,[sp,#4];'
         f'ldr r0,[r8,#0];{c("r1", YF4_MAGIC)}cmp r0,r1;bne sc_empty;'
         # Valid YF4 header: copy up to 31 printable ASCII chars from +48..+78 into entry+4.
         'movs r9,#1;add r0,r8,#48;adds r1,r6,#4;movs r2,#0;'
@@ -958,7 +980,13 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'sc_nend:cmp r2,#0;beq sc_nterm;subs r3,r2,#1;ldrb r3,[r1,r3];cmp r3,#0x20;bne sc_nterm;subs r2,#1;b sc_nend;'
         'sc_nterm:movs r3,#0;strb r3,[r1,r2];'
         'cmp r2,#0;bne sc_mipu;'
-        # Empty header title: fill default "LUT XX".
+        # Prefer a filename stem when there is no printable header title.
+        f'{c("r0",cache_addr + CATALOG_OFFSET)}ldr r0,[r0,r5,lsl #2];cmp r0,#0;beq sc_default;'
+        f'adds r0,#{len(catalog.DIRECTORY)};movs r2,#0;'
+        'sc_stem:ldrb r3,[r0,#4];cmp r3,#0;beq sc_stem_end;ldrb r3,[r0],#1;'
+        'strb r3,[r1,r2];adds r2,#1;cmp r2,#31;blo sc_stem;'
+        'sc_stem_end:movs r3,#0;strb r3,[r1,r2];b sc_mipu;'
+        'sc_default:'
         + c('r0', int.from_bytes(b'LUT ', 'little')) + 'str r0,[r1,#0];'
         'movs r2,#10;udiv r3,r5,r2;mls r0,r3,r2,r5;'
         'adds r3,#48;strb r3,[r1,#4];adds r0,#48;strb r0,[r1,#5];movs r0,#0;strb r0,[r1,#6];'
@@ -968,11 +996,12 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'sc_mcp:ldr r3,[r0],#4;str r3,[r1],#4;subs r2,#1;bne sc_mcp;'
         'orr r9,r9,#2;'
         'sc_store:str r9,[r6,#0];adds r10,#1;b sc_next;'
+        f'sc_bad:mov r0,r7;{n(FS_CLOSE)}'
         # Missing/invalid file: store "(Empty)" in name field.
         f'sc_empty:{c("r0", empty_str)}adds r1,r6,#4;movs r2,#0;'
         'sc_ecp:ldrb r3,[r0,r2];strb r3,[r1,r2];adds r2,#1;cmp r3,#0;bne sc_ecp;'
         'sc_next:adds r5,#1;b sc_loop;'
-        'sc_done:lsls r0,r10,#8;orr r0,r0,#1;str r0,[r4,#0];dmb sy;mov r0,r10;'
+        'sc_done:ldr r0,[sp,#4];bl plut_reconcile;lsls r0,r10,#8;orr r0,r0,#1;str r0,[r4,#0];dmb sy;mov r0,r10;'
         'sc_ret:add sp,#16;pop {r4-r10,pc};'
 
         # plut_apply_preview(r0=state, r1=slot, r2=flags) -> r0=1 if applied/OFF, 0 if empty/invalid.
@@ -1031,15 +1060,15 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         f'sn_unscanned:{c("r0", empty_str)}pop {{r3-r5,pc}};'
         f'sn_off:{c("r0", off_str)}pop {{r3-r5,pc}};'
 
-        # plut_next_slot(r0=cur_slot, r1=delta) -> r0=next_slot (skips empty slots when any exist).
-        # Never scans SD on UI task: an unscanned cache steps 0..16 without card I/O.
+        # plut_next_slot(r0=cur_slot, r1=delta) -> r0=next_slot (skips every missing or invalid slot).
+        # Until scanning completes, and on an empty card, only OFF is selectable.
         'plut_next_slot:push {r3-r7,lr};mov r4,r0;movs r5,#1;cmp r1,#0;it lt;mvnlt r5,#0;'
         f'{c("r6", cache_addr)}ldr r0,[r6,#0];tst r0,#1;it eq;moveq r0,#0;'
-        f'ns_ready:lsrs r7,r0,#8;movs r2,#{LUT_SLOTS + 1};'
+        f'ns_ready:lsrs r7,r0,#8;cmp r7,#0;bne ns_count;movs r4,#0;b ns_done;ns_count:movs r2,#{LUT_SLOTS + 1};'
         'ns_step:adds r4,r4,r5;'
         f'cmp r4,#0;it lt;movlt r4,#{LUT_SLOTS};'
         f'cmp r4,#{LUT_SLOTS};it gt;movgt r4,#0;'
-        'cmp r4,#0;beq ns_done;cmp r7,#0;beq ns_done;'
+        'cmp r4,#0;beq ns_done;'
         f'subs r0,r4,#1;movw r1,#{CACHE_ENTRY_BYTES};mul r0,r0,r1;adds r0,#4;ldr r0,[r6,r0];'
         'tst r0,#1;bne ns_done;'
         'subs r2,#1;bne ns_step;movs r4,#0;'
@@ -1123,7 +1152,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         # plut_draw_picker(r0=slot; <0 requests erase):
         # Renders the Nikon Picture-Control-style 576x64 i-menu LUT picker (full custom LUT name on top,
         # horizontal 9-tile slot strip with Nikon-yellow active highlight on bottom) into hud_pixels.
-        'plut_draw_picker:push {r4-r11,lr};sub sp,#84;mov r4,r0;'
+        f'plut_draw_picker:push {{r4-r11,lr}};sub sp,#{picker_sp};mov r4,r0;'
         f'{c("r5", hud_state)}'
         'cmp r4,#0;bge pk_scan;'
         f'movs r0,#{HUD_ERASE_PICKER};str r0,[r5,#0];dmb sy;b pk_out;'
@@ -1157,8 +1186,8 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         # Blit full custom LUT title on upper half (x=12, y=4).
         f'pk_title:mov r0,sp;{c("r1", (pty * pw + ptx) * 4)}add r1,r6,r1;'
         f'movw r2,#{pw * 4};{c("r3", fg_rgba)}bl plut_blit_str;'
-        # Build avail[] list at sp+48..64 (0=OFF + installed slots 1..16) and find sel_idx (r9).
-        'add r7,sp,#48;movs r0,#0;strb r0,[r7,#0];movs r8,#1;movs r9,#0;'
+        # Build avail[] list at sp+60 (OFF plus installed slots) and find sel_idx (r9).
+        'add r7,sp,#60;movs r0,#0;strb r0,[r7,#0];movs r8,#1;movs r9,#0;'
         f'movs r10,#1;{c("r11", cache_addr)}'
         f'pk_av:cmp r10,#{LUT_SLOTS};bhi pk_win;'
         f'subs r0,r10,#1;movw r1,#{CACHE_ENTRY_BYTES};mul r0,r0,r1;adds r0,#4;ldr r0,[r11,r0];'
@@ -1166,16 +1195,16 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'cmp r10,r4;it eq;moveq r9,r8;'
         'strb r10,[r7,r8];adds r8,#1;'
         'pk_av_n:adds r10,#1;b pk_av;'
-        # Sliding window: win_start (sp+72), vis (sp+76).
+        # Sliding window: win_start (sp+52), vis (sp+56).
         f'pk_win:cmp r8,#{pt_n};bhi pk_win_sc;'
-        'movs r0,#0;str r0,[sp,#72];str r8,[sp,#76];b pk_tiles;'
-        f'pk_win_sc:movs r0,#{pt_n};str r0,[sp,#76];'
+        'movs r0,#0;str r0,[sp,#52];str r8,[sp,#56];b pk_tiles;'
+        f'pk_win_sc:movs r0,#{pt_n};str r0,[sp,#56];'
         'subs r0,r9,#4;cmp r0,#0;it lt;movlt r0,#0;'
-        f'subs r1,r8,#{pt_n};cmp r0,r1;it gt;movgt r0,r1;str r0,[sp,#72];'
+        f'subs r1,r8,#{pt_n};cmp r0,r1;it gt;movgt r0,r1;str r0,[sp,#52];'
         # Draw vis tiles across bottom strip.
         'pk_tiles:movs r8,#0;'                              # r8 = tile index t (0..vis-1)
-        'pk_tl:ldr r0,[sp,#76];cmp r8,r0;bhs pk_clean;'
-        'ldr r0,[sp,#72];add r0,r0,r8;add r1,sp,#48;ldrb r9,[r1,r0];'  # r9 = slot_num
+        'pk_tl:ldr r0,[sp,#56];cmp r8,r0;bhs pk_clean;'
+        'ldr r0,[sp,#52];add r0,r0,r8;add r1,sp,#60;ldrb r9,[r1,r0];'  # r9 = slot_num
         f'movs r0,#{pt_step};mul r10,r8,r0;adds r10,#{pt_x0};'         # r10 = tx
         # Pick tile colors based on (slot_num == active_slot).
         f'cmp r9,r4;beq pk_tsel;{c("r11", tile_bg_rgba)}{c("r12", tile_bd_rgba)}b pk_tfill;'
@@ -1188,8 +1217,8 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'pk_tc:str r7,[r2],#4;subs r3,#1;bne pk_tc;'
         f'str r12,[r1,#0];str r12,[r1,#{(pt_w - 1) * 4}];'
         f'add r1,r1,#{pw * 4};adds r0,#1;b pk_tr;'
-        # Format tile label ("OFF" or "01".."16") at sp+68 and blit centered inside tile.
-        'pk_tstr:add r0,sp,#68;cmp r9,#0;bne pk_tnum;'
+        # Format tile label ("OFF" or two digits) at sp+48 and blit centered inside tile.
+        'pk_tstr:add r0,sp,#48;cmp r9,#0;bne pk_tnum;'
         + c('r1', int.from_bytes(b'OFF\x00', 'little')) + 'str r1,[r0,#0];movs r7,#11;b pk_tblit;'
         'pk_tnum:movs r1,#10;udiv r2,r9,r1;mls r3,r2,r1,r9;'
         'adds r2,#48;strb r2,[r0,#0];adds r3,#48;strb r3,[r0,#1];movs r2,#0;strb r2,[r0,#2];movs r7,#17;'
@@ -1199,7 +1228,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
         'pk_tgo:bl plut_blit_str;adds r8,#1;b pk_tl;'
         f'pk_clean:{c("r0", hud_pixels)}{c("r1", hud_art.PICKER_PIXEL_BYTES)}{n(CACHE_CLEAN)}dsb sy;'
         f'movs r0,#{HUD_PICKER};str r0,[r5,#0];dmb sy;'
-        'pk_out:add sp,#84;pop {r4-r11,pc};'
+        f'pk_out:add sp,#{picker_sp};pop {{r4-r11,pc}};'
 
         # plut_hud_tick(): OpenVG draw callback invoked inside ready_banner's 0x103BC608 hook!
         # Draws either the 384x32 top Fn+dial HUD (3s timeout) or the 576x64 i-menu LUT picker.
@@ -1259,7 +1288,7 @@ def _slot_cache_and_hud_asm(mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
 
 
 def _boot_preview_asm(ensure, plut_get, scan_fn, open_slot_fn, hdr_buf, mipu_buf, stock_snap):
-    """Load-time (loader task): populate the 16-slot LUT header cache once at boot so UI/i-menu
+    """Load-time (loader task): populate the LUT header cache once at boot so UI/i-menu
     lookups never touch the SD card, and if a LUT is selected load its MP01/HS01 preview."""
     return (
         'push {r4-r8,lr};sub sp,#16;'
@@ -1846,7 +1875,7 @@ def _mipu_hook_asm(get, state_offset, mipu_buf, stock_snap, hud_state=None, tick
 
 
 def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf,
-               cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
+               cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap, directory,
                hud_pixels=0, hud_desc=0, picker_desc=0, popup_state=0, ram_offset=None, portrait_offset=None,
                smp_job=0, log_append=0):
     """Assemble the Photo LUT hook + loader + NV16/NV12 kernels + cache/HUD as one block.
@@ -1897,7 +1926,7 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
         + _slot_cache_and_hud_asm(
             mipu_buf, cache_addr, hdr_buf, off_str, empty_str,
             font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
-            hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc,
+            hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc, directory=directory,
         )
         + _blend_asm()
         + ''.join(_apply_nv16_asm(shift) + _apply_nv12_asm(shift) for shift in TABLE_SHIFTS)
@@ -1955,6 +1984,7 @@ def add(plan, downstream=False):
         cache_addr = plan.alloc(bytes(CACHE_BYTES))
         hdr_raw = plan.alloc(bytes(YF4_HEADER_BYTES + 64))
         hdr_buf = (hdr_raw + 63) & ~63  # 64-byte aligned: FS_READ uses DMA
+    directory = plan.alloc(catalog.DIRECTORY + b'\0')
     off_str = plan.alloc(b'OFF\0')
     empty_str = plan.alloc(b'(Empty)\0')
     font_addr = plan.alloc(hud_art.build_font_bitmap(plan.image))
@@ -1981,7 +2011,7 @@ def add(plan, downstream=False):
     core_addr = plan.address
     core_code = build_core(
         core_addr, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf,
-        cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap,
+        cache_addr, hdr_buf, off_str, empty_str, font_addr, hud_state, ensure, plut_get, is_card, stock_snap, directory,
         hud_pixels=hud_pixels, hud_desc=hud_desc, picker_desc=picker_desc, popup_state=popup_state,
         ram_offset=ram_offset, portrait_offset=portrait_offset, smp_job=smp_job, log_append=log_append,
     )
@@ -2057,7 +2087,7 @@ def add(plan, downstream=False):
         hud_state=hex(hud_state),
         hud_pixels=hex(hud_pixels),
         hud_desc=hex(hud_desc),
-        slots=LUT_SLOTS,
+        slots=LUT_SLOTS, directory=catalog.DIRECTORY.decode(), catalog=hex(cache_addr + CATALOG_OFFSET),
         state_offset=control['state_offset'],
         call_sites=[hex(site) for site in date_stamp.CALL_SITES],
         pool_candidates=[hex(i) for i in POOL_CANDIDATES],
@@ -2079,7 +2109,7 @@ def add(plan, downstream=False):
         info.update(gate=hex(address), gate_entry=hex(gate_addr | 1),
                     resume=hex(date_stamp.RESUME | 1))
     if is_card:
-        # Card builds: at load, populate the 16-slot LUT title/preview cache on the loader task
+        # Card builds: at load, populate the LUT title/preview cache on the loader task
         # so UI/i-menu lookups never open files, then load the active slot's preview.
         open_addr = core_addr + ENTRY_OPEN
         boot = plan.alloc(bytes(BOOT_BYTES))

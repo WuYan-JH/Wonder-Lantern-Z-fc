@@ -25,6 +25,17 @@ If the camera already has the matching resident loader, turn it off and replace 
 
 ### Adding photo LUTs
 
+**Experimental directory scan (source build, pending camera testing)**
+
+Keep the original English filenames in `ZFC/LUT/` and restart after adding or removing files. The eighth tab and photo i-menu share the list. An empty directory shows only OFF. Replace only the card patch. If you use the short name `WL.PAT`, keep higher-priority `WL.PATCH` and `WL~1.PAT` out of the same folder.
+
+- At startup, the patch checks the size and header signature of the first 64 visible `.YF4` candidates in directory order. It skips subdirectories. Use printable ASCII filenames up to 116 characters. Longer or non-ASCII names require an accessible 8.3 alias.
+- Numbered files keep their slots. Other files fill free slots in ASCII filename order. The list uses the embedded title or the filename stem, and keeps duplicate titles as separate entries. Moving or renaming the selected file can reset the selection to OFF.
+- When the list is empty, the OFF row shows scan counts. D counts candidates, O counts opened files, S counts files that passed the size and seek checks, and R counts full header reads.
+- Run `python -m unittest discover -s tests -p test_photo_lut_catalog.py` with the project dependencies to test the catalogue without camera firmware. The full integration test also runs the C 1.81 directory, seek and read wrappers.
+
+**Published v2.7 patch**
+
 Create a `LUT` folder inside `ZFC` on the SD card. Use compatible `.YF4` files and name them by slot, from `LUT01.YF4` through `LUT16.YF4`. If you have a single LUT, put it at `ZFC/LUT/LUT01.YF4`. In the eighth menu tab, open **Photo LUT** and select the matching slot. Convert `.cube` files to compatible `.YF4` files on your computer before copying them.
 
 ```text
@@ -64,7 +75,7 @@ Join **Nikan Zfc固件交流群** on QQ (**1018857819**) to discuss the firmware
 | `m900` | Enables exposures of up to 900 seconds in manual exposure mode. |
 | `skin-soften` | Applies JPEG skin softening with Low, Medium, and Strong levels. Off by default. |
 | `soft-focus` | Applies a White Mist or Black Mist JPEG effect with Low, Medium, and Strong levels. Off by default. |
-| `photo-lut` | Loads a 3D LUT from the SD card for live preview and in-camera JPEGs. Capture processing uses both cores when available. Supports up to 16 slots. |
+| `photo-lut` | Loads a 3D LUT from the SD card for live preview and in-camera JPEGs. Capture processing uses both cores when available. The experimental source build scans up to 64 candidates. The published v2.7 patch supports 16 numbered slots. |
 | `film-grain` | Adds FUJI400 or HP5-style grain to JPEGs with six strength levels. Can also write grain parameters to NEF XMP metadata. |
 | `date-stamp` | Adds a film-style date stamp to JPEGs with five formats, four colors, optional glow, and portrait-aware placement. |
 | `nef-menu` | Select lossless compressed, compressed, or uncompressed NEF. |
