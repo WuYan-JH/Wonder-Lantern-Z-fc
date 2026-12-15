@@ -8,7 +8,6 @@ Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.P
 
 **当前版本：v2.8。** 在原有 24 项核心功能的基础上，本版新增机身诊断与拍照 Fn 按键分配，扩展照片 LUT（支持 1 KiB 硬件直出与 20 MiB NU20）、示波器和竖屏/横屏取景布局优化，修复已知崩溃与预览问题，并同步发布 **Windows / macOS 离线配套桌面工具**，支持导入本地照片实时预览对比、挑选喜欢的 LUT 与快门声音并一键直写 SD 卡。
 
-> [!NOTE]
 >
 > ### 💬 Nikan Zfc 固件交流群：`1018857819`
 >
@@ -18,7 +17,6 @@ Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.P
 
 ## v2.8 更新内容
 
-> [!IMPORTANT]
 >
 > ### ❗ 重点更新：Windows / macOS 离线配套桌面工具
 >
@@ -100,7 +98,7 @@ Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.P
 
 ### [v2.8 · 2026-12-14](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/tag/v2.8)
 
-* ❗ **重点新增：发布 Windows / macOS 离线配套桌面工具**，支持导入本地样片实时分屏预览挑选喜欢的照片 LUT、制作自定义快门声音并一键直写 SD 卡。
+❗ **重点新增：发布 Windows / macOS 离线配套桌面工具**，支持导入本地样片实时分屏预览挑选喜欢的照片 LUT、制作自定义快门声音并一键直写 SD 卡。
 
 * 新增 1 KiB Direct-ISP 硬件直出和 20 MiB NU20 照片 LUT，保留 64 MiB 完整表，三种格式可混用，并修复挂载/预览稳定性问题。
 
@@ -132,13 +130,10 @@ Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.P
 
 **加载器只需安装一次。** 固件版本出现 `+WL` 后，日常升级只需在相机关机时替换 SD 卡上的 `ZFC/WL.PATCH`，无需重新刷入 `EG198581.BIN`。
 
-> [!TIP]
 >
 > ### 📦 [v2.8 完整发布页](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/tag/v2.8)
 >
 > [首次安装加载器 EG198581.BIN](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.7/EG198581.BIN) · [v2.8 WL.PATCH](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.8/WL.PATCH) · [Windows 离线工具](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.8/WonderLanternZfcTool-win64.zip) · [macOS 通用版离线工具](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.8/WonderLanternZfcTool-macOS-universal.zip)
-
-> [!IMPORTANT]
 > 本版仅适用于 **Nikon Z fc C 1.81**。首次安装前请备份 SD 卡、充满电；已有 `+WL` 的机身只更新卡补丁。
 
 | 文件 | 放置位置 | 用途 |
@@ -151,9 +146,7 @@ Wonder Lantern Z fc 面向 **Nikon Z fc C 1.81**，通过 SD 卡上的 `ZFC/WL.P
 
 ## 配套离线桌面工具使用说明
 
-> [!IMPORTANT]
 > **推荐使用离线配套桌面工具**：导入自己的本地样片即可实时预览对比 34 款内置风格或自定义 `.cube` 效果，挑好喜欢的 LUT 与快门声后一键直写 SD 卡，省去手动转换和重命名。
->
 > 下载：[Windows 64 位](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.8/WonderLanternZfcTool-win64.zip) · [macOS 通用版](https://github.com/WuYan-JH/Wonder-Lantern-Z-fc/releases/download/v2.8/WonderLanternZfcTool-macOS-universal.zip)
 
 ### 启动方式
